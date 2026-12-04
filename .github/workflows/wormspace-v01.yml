@@ -1,0 +1,44 @@
+name: Wormspace v0.1 - native seeds and encrypted transfer
+on:
+  push:
+    branches: ['wormspace/v0.1']
+    paths:
+      - 'wormspace/**'
+      - 'native/include/mundo_x/wormspace_seed.hpp'
+      - '.github/workflows/wormspace-v01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Native projection and real TCP regression
+        run: |
+          mkdir -p wormspace/out
+          bash wormspace/scripts/test-host.sh | tee wormspace/out/host-test.log
+      - name: Android SDK and pinned NDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+      - name: Compile sign and verify standalone APK
+        run: bash wormspace/scripts/build-apk.sh
+      - name: Archive reproducible source
+        run: |
+          git archive --format=zip --output=wormspace/out/Wormspace-v0.1-source.zip HEAD wormspace native/include/mundo_x/wormspace_seed.hpp .github/workflows/wormspace-v01.yml
+          git rev-parse HEAD > wormspace/out/commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wormspace-v0.1-Android
+          path: wormspace/out/
+          if-no-files-found: error
+          retention-days: 30
