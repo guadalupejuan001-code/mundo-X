@@ -46,6 +46,7 @@ namespace cosmic_pc {
 class EtherStateRam {
  public:
   static constexpr std::size_t kPageSize = SparseRam::kPageSize;
+  static constexpr std::size_t kReadSpanMaxBytes = kPageSize;
   static constexpr std::size_t kPatternSize = SparseRam::kPatternSize;
   static constexpr std::size_t kCompactStoreBytes = 64;
   static constexpr std::size_t kPagesPerTable = SparseRam::kPagesPerTable;
@@ -2023,11 +2024,32 @@ class EtherStateRam {
     // partial first/last words need no rounded access or allocation.
     const auto end = inside + count;
     auto cursor = inside;
+    const auto base_span = [&](std::size_t first, std::size_t last) {
+      // A gap ends at a correction's word boundary. Handle partial edges
+      // once, then use fixed eight-byte stores for the interior, rather than
+      // rechecking alignment and issuing a variable-size memcpy per word.
+      if (const auto skip = first % kPatternSize) {
+        const auto part = std::min(last - first, kPatternSize - skip);
+        rule.read(first, destination + first - inside, part);
+        first += part;
+      }
+      while (last - first >= kPatternSize) {
+        const auto bits = rule.word(first / kPatternSize);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        std::memcpy(destination + first - inside, &bits, kPatternSize);
+#else
+        for (std::size_t byte = 0; byte < kPatternSize; ++byte)
+          destination[first - inside + byte] = static_cast<std::uint8_t>(bits >> (byte * 8));
+#endif
+        first += kPatternSize;
+      }
+      if (first != last) rule.read(first, destination + first - inside, last - first);
+    };
     for (auto it = first_change; it != last_change; ++it) {
       const auto begin = std::size_t(it->word()) * kPatternSize;
       if (begin >= end) break;
       if (cursor < begin) {
-        rule.read(cursor, destination + cursor - inside, begin - cursor);
+        base_span(cursor, begin);
         cursor = begin;
       }
       const auto next = std::min(begin + kPatternSize, end);
@@ -2036,7 +2058,7 @@ class EtherStateRam {
       cursor = next;
       if (cursor == end) return;
     }
-    if (cursor < end) rule.read(cursor, destination + cursor - inside, end - cursor);
+    if (cursor < end) base_span(cursor, end);
   }
 #endif
 
@@ -2086,12 +2108,12 @@ class EtherStateRam {
       return;
     }
 #if MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS
-    // Limit this experiment to generated short rules, where measurements show
-    // gains from avoiding repeated words. Keep uniform and long runs unchanged.
-    // This 256-byte bound is independent of the 256-bit transport width.
-    // The option is off by default: enabling it also changes compiler inlining
-    // decisions in adjacent read paths, which still requires target profiling.
-    if (rule.generated() && count <= 256) {
+    // Page-bounded generated reads visit each correction once and emit each
+    // requested word once, rather than generating a page and then regenerating
+    // its changed words. The caller already splits at page boundaries. This
+    // byte bound is independent of the selectable transport width. Keep the
+    // existing uniform-rule and fixed aligned 32-byte paths unchanged.
+    if (rule.generated() && count <= kReadSpanMaxBytes) {
       copy_rule_spans(rule, first_change, page->changes.end(), inside, destination, count);
       return;
     }

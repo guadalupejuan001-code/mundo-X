@@ -17,14 +17,15 @@ namespace cosmic_pc::ram_bus {
 // A build-time transport choice, not an x86 instruction/atomicity guarantee.
 // All translation units in one executable must select the same width.
 static_assert(MUNDO_X_RAM_BUS_BITS == 64 || MUNDO_X_RAM_BUS_BITS == 128 ||
-              MUNDO_X_RAM_BUS_BITS == 256, "RAM bus supports 64, 128 or 256 bits");
+              MUNDO_X_RAM_BUS_BITS == 256 || MUNDO_X_RAM_BUS_BITS == 512,
+              "RAM bus supports 64, 128, 256 or 512 bits");
 inline constexpr std::size_t kBeatBytes = MUNDO_X_RAM_BUS_BITS / 8;
 inline constexpr std::size_t kInlineBurstBytes = 128;
 
 namespace detail {
 template <std::size_t Bytes>
 struct BeatType {
-  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32);
+  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
   using type = std::array<std::uint64_t, Bytes / sizeof(std::uint64_t)>;
 };
 
@@ -32,6 +33,7 @@ struct BeatType {
 template <> struct BeatType<8> { using type = uint8x8_t; };
 template <> struct BeatType<16> { using type = uint8x16_t; };
 template <> struct BeatType<32> { using type = uint8x16x2_t; };
+template <> struct BeatType<64> { using type = uint8x16x4_t; };
 #endif
 
 template <std::size_t Bytes>
@@ -42,7 +44,8 @@ inline Beat<Bytes> load(const std::uint8_t* source) noexcept {
 #if defined(__aarch64__) && defined(__ARM_NEON)
   if constexpr (Bytes == 8) return vld1_u8(source);
   else if constexpr (Bytes == 16) return vld1q_u8(source);
-  else return vld1q_u8_x2(source);
+  else if constexpr (Bytes == 32) return vld1q_u8_x2(source);
+  else return vld1q_u8_x4(source);
 #else
   Beat<Bytes> beat;
   std::memcpy(beat.data(), source, Bytes);
@@ -55,7 +58,8 @@ inline void store(std::uint8_t* destination, const Beat<Bytes>& beat) noexcept {
 #if defined(__aarch64__) && defined(__ARM_NEON)
   if constexpr (Bytes == 8) vst1_u8(destination, beat);
   else if constexpr (Bytes == 16) vst1q_u8(destination, beat);
-  else vst1q_u8_x2(destination, beat);
+  else if constexpr (Bytes == 32) vst1q_u8_x2(destination, beat);
+  else vst1q_u8_x4(destination, beat);
 #else
   std::memcpy(destination, beat.data(), Bytes);
 #endif
@@ -66,7 +70,10 @@ inline Beat<Bytes> apply_basis(Beat<Bytes> data, const Beat<Bytes>& basis) noexc
 #if defined(__aarch64__) && defined(__ARM_NEON)
   if constexpr (Bytes == 8) return veor_u8(data, basis);
   else if constexpr (Bytes == 16) return veorq_u8(data, basis);
-  else return {{veorq_u8(data.val[0], basis.val[0]), veorq_u8(data.val[1], basis.val[1])}};
+  else if constexpr (Bytes == 32)
+    return {{veorq_u8(data.val[0], basis.val[0]), veorq_u8(data.val[1], basis.val[1])}};
+  else return {{veorq_u8(data.val[0], basis.val[0]), veorq_u8(data.val[1], basis.val[1]),
+                veorq_u8(data.val[2], basis.val[2]), veorq_u8(data.val[3], basis.val[3])}};
 #else
   for (std::size_t lane = 0; lane < data.size(); ++lane) data[lane] ^= basis[lane];
   return data;
@@ -77,14 +84,18 @@ inline Beat<Bytes> apply_basis(Beat<Bytes> data, const Beat<Bytes>& basis) noexc
 // loop. Snapshot all beats before storing, including for overlapping buffers.
 template <std::size_t Bytes>
 inline void transfer32(std::uint8_t* destination, const std::uint8_t* source) noexcept {
-  const auto a = load<Bytes>(source);
-  if constexpr (Bytes == 32) {
-    store<Bytes>(destination, a);
+  if constexpr (Bytes >= 32) {
+    // A 512-bit transport must not widen a 32-byte guest operand. In
+    // particular its last byte may be immediately before an unmapped page.
+    const auto a = load<32>(source);
+    store<32>(destination, a);
   } else if constexpr (Bytes == 16) {
+    const auto a = load<Bytes>(source);
     const auto b = load<Bytes>(source + Bytes);
     store<Bytes>(destination, a);
     store<Bytes>(destination + Bytes, b);
   } else {
+    const auto a = load<Bytes>(source);
     const auto b = load<Bytes>(source + Bytes);
     const auto c = load<Bytes>(source + 2 * Bytes);
     const auto d = load<Bytes>(source + 3 * Bytes);
@@ -111,7 +122,7 @@ static_assert(sizeof(Beat) == kBeatBytes);
 template <std::size_t Bytes>
 inline void transfer_width(std::uint8_t* destination, const std::uint8_t* source,
                            std::size_t count) noexcept {
-  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32);
+  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
   if (!count || destination == source) return;
   if (count == 32) {
     detail::transfer32<Bytes>(destination, source);
@@ -146,7 +157,7 @@ inline void transfer_width(std::uint8_t* destination, const std::uint8_t* source
 template <std::size_t Bytes>
 inline void transfer_with_basis_width(std::uint8_t* destination, const std::uint8_t* source,
                                      const std::uint8_t* basis, std::size_t count) noexcept {
-  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32);
+  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
   while (count >= Bytes) {
     detail::store<Bytes>(destination,
         detail::apply_basis<Bytes>(detail::load<Bytes>(source), detail::load<Bytes>(basis)));
