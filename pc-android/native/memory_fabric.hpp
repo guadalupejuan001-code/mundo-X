@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -650,6 +651,19 @@ class MemoryFabric {
       return;
     }
     split_read(offset, destination, count);
+  }
+
+  // Same owner/joined-readers contract as read_block. Device windows and
+  // non-state-RAM profiles never supply ordinary-RAM page provenance.
+  std::optional<mundo_x::EtherSeedPageV1> seed_page_snapshot(std::uint64_t address) const {
+#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
+    if (address > size() || kPageSize > size() - address || overlaps_window(address, kPageSize))
+      return std::nullopt;
+    return ram_.seed_page_snapshot(address);
+#else
+    (void)address;
+    return std::nullopt;
+#endif
   }
 
   // Caller holds the machine snapshot stable; device windows never qualify.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "mundo_x/ether_seed_page.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -26,10 +28,7 @@ struct EtherCoordinateRule {
   }
   std::uint64_t word(std::size_t index) const noexcept {
     if (!generated()) return value;
-    auto bits = value + (coordinate + index + 1) * 0x9e3779b97f4a7c15ull;
-    bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9ull;
-    bits = (bits ^ (bits >> 27)) * 0x94d049bb133111ebull;
-    return bits ^ (bits >> 31);
+    return ether_seed_word_v1(value, coordinate + index);
   }
   std::uint8_t byte(std::size_t offset) const noexcept {
     return static_cast<std::uint8_t>(word(offset / 8) >> ((offset % 8) * 8));

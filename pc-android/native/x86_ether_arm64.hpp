@@ -1621,19 +1621,35 @@ class NativeCode {
 };
 
 struct Cache {
+  // A negative lookup needs identity and validation bytes, not sixteen decoded
+  // instructions. Keep decoded payloads separate from the stable Entry slots.
+  // The counter belongs to this non-movable Cache and outlives all its sets.
+  struct DecodedBlock {
+    Block block;
+    std::size_t* live;
+    DecodedBlock(const Block& decoded, std::size_t& count) noexcept
+        : block(decoded), live(&count) { ++*live; }
+    DecodedBlock(const DecodedBlock&) = delete;
+    DecodedBlock& operator=(const DecodedBlock&) = delete;
+    ~DecodedBlock() { --*live; }
+  };
   struct Entry {
     std::uint64_t rip = 0, physical = 0, cr3 = 0;
     std::uint64_t last_used = 0;
     std::uint64_t code_version = 0;
     unsigned cpl = 0, checked_bytes = 0;
-    bool occupied = false, joint_checked = false;
+    bool occupied = false, joint_checked = false, long_mode = true;
     std::array<std::uint8_t, Block::kMaxBytes> bytes{};
-    Block block;
+    std::unique_ptr<DecodedBlock> decoded;
     NativeCode code;
     RegisterStateVector state_vector;
     std::array<Entry*, 2> links{};
 
+    bool has_block() const noexcept { return bool(decoded); }
+    const Block& block() const noexcept { return decoded->block; }
+
     unsigned run_state_vector(Frame& frame, unsigned limit) const noexcept {
+      if (!decoded) return 0;
       auto* const registers = frame.guest_regs;
       if (state_vector.compare_register != RegisterStateVector::kRegisters) {
         const auto rounds = state_vector.project_compare(registers, limit, frame.left, frame.right);
@@ -1648,7 +1664,7 @@ struct Cache {
       }
 
       RegisterStateVector::Registers tail;
-      const auto rounds = state_vector.project_tail(block, registers, limit, tail);
+      const auto rounds = state_vector.project_tail(block(), registers, limit, tail);
       if (!rounds) return 0;
 
       const auto previous_remaining = frame.loop_remaining;
@@ -1668,7 +1684,14 @@ struct Cache {
     }
 
     void invalidate(std::uint64_t address) noexcept {
-      clear();
+      // Reuse an existing positive payload when the same slot is decoded
+      // again. A new negative result releases it in remember_decoded().
+      // This avoids a heap allocation on every mapping/code invalidation.
+      code.clear();
+      checked_bytes = 0;
+      code_version = 0;
+      joint_checked = false;
+      links = {};
       rip = address;
       occupied = true;
     }
@@ -1680,6 +1703,7 @@ struct Cache {
       occupied = false;
       joint_checked = false;
       links = {};
+      decoded.reset();
     }
   };
   static constexpr std::uint64_t kLogicalBytes = std::uint64_t{1} << 48;
@@ -1708,9 +1732,27 @@ struct Cache {
   std::uint64_t logical_bytes() const noexcept { return logical_bytes_; }
   unsigned allocated_sets() const noexcept { return allocated_sets_; }
   unsigned metadata_mappings() const noexcept { return 1; }
+  std::size_t decoded_payloads() const noexcept { return decoded_payloads_; }
+  std::size_t decoded_payload_bytes() const noexcept { return decoded_payloads_ * sizeof(DecodedBlock); }
+  std::size_t header_bytes() const noexcept { return sizeof(Cache) + allocated_sets_ * sizeof(Set); }
+  std::size_t metadata_bytes() const noexcept { return header_bytes() + decoded_payload_bytes(); }
   CodeArena& code_arena() noexcept { return code_arena_; }
   const CodeArena& code_arena() const noexcept { return code_arena_; }
   const Set* find_set(std::uint64_t rip) const noexcept { return sets_[set_index(rip)]; }
+
+  void remember_decoded(Entry& entry, const Block& block) {
+    if (block.can_translate()) {
+      // Allocate before publishing validation state. If allocation fails, the
+      // caller retains checked_bytes == 0 and takes the existing scalar path.
+      if (entry.decoded) entry.decoded->block = block;
+      else entry.decoded = std::make_unique<DecodedBlock>(block, decoded_payloads_);
+      entry.state_vector = RegisterStateVector::build(block);
+    } else {
+      entry.decoded.reset();
+      entry.state_vector = {};
+    }
+    entry.long_mode = block.long_mode;
+  }
 
   Entry* find_compiled(std::uint64_t rip) noexcept {
     auto* set = sets_[set_index(rip)];
@@ -1798,6 +1840,7 @@ struct Cache {
   std::array<Set*, kSets> sets_{};
   std::byte* metadata_;
   unsigned allocated_sets_ = 0;
+  std::size_t decoded_payloads_ = 0;
   const std::uint64_t logical_bytes_;
   CodeArena code_arena_;
 };

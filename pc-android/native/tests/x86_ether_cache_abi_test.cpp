@@ -6,9 +6,9 @@
 #include <stdexcept>
 #include <vector>
 
-// Measure the compiled ARM64 ABI, including the larger Entry with native links.
-// Metadata excludes allocator overhead and executable mappings; this is not a
-// physical Android resident-memory estimate.
+// Measure the compiled ARM64 ABI: stable entry headers, lazy decoded payloads
+// and native links. Metadata excludes allocator overhead and executable
+// mappings; this is not a physical Android resident-memory estimate.
 int main() {
 #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
   using namespace cosmic_pc::ether_arm64;
@@ -18,7 +18,7 @@ int main() {
     Cache cache(Cache::kLogicalBytes);
     if (cache.allocated_sets() != 0) throw std::runtime_error("cache allocated sets eagerly");
     const auto found = cache.lookup(0xa940);
-    if (!found || cache.allocated_sets() != 1 || !found->pending)
+    if (!found || cache.allocated_sets() != 1 || !found->pending || cache.decoded_payloads())
       throw std::runtime_error("first lookup failed to allocate one local probe set");
     const auto one_set = sizeof(Cache) + sizeof(Cache::Set);
     cache.clear();
@@ -52,7 +52,11 @@ int main() {
       throw std::runtime_error("arena did not recompile immediately on a second flush");
 
     const auto total_entries = std::uint64_t(Cache::kSets) * Cache::kWays;
-    const auto maximum_metadata = sizeof(Cache) + std::uint64_t(Cache::kSets) * sizeof(Cache::Set);
+    const auto maximum_headers = sizeof(Cache) + std::uint64_t(Cache::kSets) * sizeof(Cache::Set);
+    // All four resident entries and four probes may hold positive blocks.
+    // This upper bound differs from the lazy bytes actually materialized.
+    const auto maximum_payloads = total_entries * 2 * sizeof(Cache::DecodedBlock);
+    const auto maximum_metadata = maximum_headers + maximum_payloads;
     std::cout << "{\"status\":\"PASS\",\"abi\":\"aarch64\",\"pointer_bytes\":" << sizeof(void*)
       << ",\"sets\":" << Cache::kSets << ",\"ways\":" << Cache::kWays
       << ",\"translated_block_capacity\":" << total_entries
@@ -64,6 +68,9 @@ int main() {
       << ",\"cache_object_bytes\":" << sizeof(Cache)
       << ",\"cold_metadata_bytes_per_cpu\":" << sizeof(Cache)
       << ",\"one_set_metadata_bytes_per_cpu\":" << one_set
+      << ",\"maximum_header_bytes_per_cpu\":" << maximum_headers
+      << ",\"maximum_decoded_payload_bytes_per_cpu\":" << maximum_payloads
+      << ",\"decoded_block_payload_bytes\":" << sizeof(Cache::DecodedBlock)
       << ",\"maximum_metadata_bytes_per_cpu\":" << maximum_metadata
       << ",\"maximum_metadata_bytes_16_cpus\":" << maximum_metadata * 16
       << ",\"frame_bytes\":" << sizeof(Frame)

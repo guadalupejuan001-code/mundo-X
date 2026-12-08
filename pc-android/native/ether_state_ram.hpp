@@ -706,6 +706,34 @@ class EtherStateRam {
     for (const auto& cell : cells) output[cell.first - first] = cell.second;
   }
 
+  // The caller owns the VM/RAM for the duration of acquisition, as for a DMA
+  // read. The returned value owns every correction and survives later stores;
+  // it is a content hint, never permission to read a stale page as current.
+  std::optional<mundo_x::EtherSeedPageV1> seed_page_snapshot(std::uint64_t address) const {
+    using SeedPage = mundo_x::EtherSeedPageV1;
+    static_assert(kPageSize == SeedPage::page_bytes);
+    if (!seeded_field() || address % kPageSize || address > size() ||
+        kPageSize > size() - address || quantum_intersects(address, kPageSize)) return std::nullopt;
+    const auto index = address / kPageSize;
+    const auto* page = find_page(index);
+    // Reject before allocating/copying a correction list. Dense and connector
+    // formats keep their normal read path and are not reverse-engineered here.
+    if (page && (page->packed || page->connector || page->spilled || page->from_media() ||
+                 page->changes.size() > SeedPage::max_corrections)) return std::nullopt;
+    const auto rule = rule_at(index, page);
+    if (!rule.generated() || rule.coordinate % SeedPage::words) return std::nullopt;
+    SeedPage result;
+    result.seed = rule.value;
+    result.first_word = rule.coordinate;
+    if (page) {
+      result.corrections.reserve(page->changes.size());
+      for (const auto& change : page->changes)
+        result.corrections.push_back({change.word(), change.coefficient()});
+    }
+    if (!result.valid()) return std::nullopt;
+    return result;
+  }
+
   // Strict observational read. Unlike read_block(), this does not populate
   // lookup/decode caches, touch LRU state, account timing, read ordinary providers,
   // or ask a quantum authority for a value. Immutable connector fragments are

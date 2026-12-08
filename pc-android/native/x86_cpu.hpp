@@ -309,7 +309,7 @@ class Cpu {
   std::uint64_t trim_ether_arm64_cache() noexcept {
 #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
     if (ether_arm64_cache_ && ether_arm64_cache_->allocated_sets()) {
-      const auto bytes = std::uint64_t(ether_arm64_cache_->allocated_sets()) * sizeof(ether_arm64::Cache::Set);
+      const auto bytes = ether_arm64_cache_->metadata_bytes() - sizeof(ether_arm64::Cache);
       ether_arm64_cache_->clear();
       ++ether_arm64_cache_trims_;
       return bytes;
@@ -323,6 +323,8 @@ class Cpu {
     unsigned allocated_sets = 0, translated_block_capacity = 0;
     unsigned cache_metadata_mappings = 0;
     std::uint64_t jit_arena_bytes_used = 0, jit_arena_capacity_bytes = 0, jit_arena_flushes = 0;
+    std::uint64_t cache_header_bytes = 0, decoded_block_payload_bytes = 0;
+    std::uint64_t decoded_block_payloads = 0;
   };
   EtherVirtualStats ether_arm64_virtual_stats() const noexcept {
 #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
@@ -330,9 +332,11 @@ class Cpu {
       const auto sets = ether_arm64_cache_->allocated_sets();
       const auto& arena = ether_arm64_cache_->code_arena();
       return {ether_arm64_cache_->logical_bytes(),
-              sizeof(ether_arm64::Cache) + std::uint64_t(sets) * sizeof(ether_arm64::Cache::Set),
+              ether_arm64_cache_->metadata_bytes(),
               sets, ether_arm64::Cache::kSets * ether_arm64::Cache::kWays,
-              ether_arm64_cache_->metadata_mappings(), arena.bytes_used(), arena.capacity(), arena.flushes()};
+              ether_arm64_cache_->metadata_mappings(), arena.bytes_used(), arena.capacity(), arena.flushes(),
+              ether_arm64_cache_->header_bytes(), ether_arm64_cache_->decoded_payload_bytes(),
+              ether_arm64_cache_->decoded_payloads()};
     }
 #endif
     return {};
@@ -360,7 +364,7 @@ class Cpu {
     InstructionView instruction_at(unsigned step) const noexcept;
     bool reads_ram() const noexcept {
 #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
-      return entry_ && !entry_->block.register_only;
+      return entry_ && !entry_->block().register_only;
 #else
       return false;
 #endif
@@ -627,8 +631,10 @@ class Cpu {
     directory_code_ = {};
     pe_checksum_stats_ = {};
     sha256_loop_stats_ = {};
-    mulx_adx_chain_batches_ = mulx_adx_code_checks_ = 0;
+    mulx_adx_chain_batches_ = mulx_adx_code_checks_ = mulx_adx_code_cache_hits_ = 0;
     mulx_adx_miss_ = {};
+    mulx_adx_code_cache_ = {};
+    mulx_adx_code_cache_next_ = 0;
     sha256_code_ = {};
     pe_checksum_code_ = {};
     pe_checksum_joint_.reset();
@@ -842,8 +848,11 @@ class Cpu {
         start_cs_==segments[CS] && !ip_written_ && is_long_mode();
   }
   void enable_mulx_adx_chains(bool enabled=true) noexcept { mulx_adx_chains_enabled_=enabled; }
+  // A/B control for structural-code reuse only. Guest data is always read anew.
+  void enable_mulx_adx_code_cache(bool enabled=true) noexcept { mulx_adx_code_cache_enabled_=enabled; }
   std::uint64_t mulx_adx_chain_batches() const noexcept { return mulx_adx_chain_batches_; }
   std::uint64_t mulx_adx_code_checks() const noexcept { return mulx_adx_code_checks_; }
+  std::uint64_t mulx_adx_code_cache_hits() const noexcept { return mulx_adx_code_cache_hits_; }
   unsigned try_mulx_adx_chain(unsigned budget);
   // ci!SymCryptFdefRawDivMod limb loop through InfiniteCore's joint register.
   // Dispatched unless MUNDO_X_CI_MULSUB32_HOOK=0 or a host disables it.
@@ -1646,10 +1655,22 @@ class Cpu {
   PeChecksumStats pe_checksum_stats_;
   Sha256LoopStats sha256_loop_stats_;
   std::uint64_t mulx_adx_chain_batches_ = 0, mulx_adx_code_checks_ = 0;
+  std::uint64_t mulx_adx_code_cache_hits_ = 0;
   bool mulx_adx_chains_enabled_ = true;
+  bool mulx_adx_code_cache_enabled_ = true;
   struct MulxAdxMiss {
     std::uint64_t rip=0, physical=0, cr3=0, epoch=0, version=0;
   } mulx_adx_miss_;
+  // Unrolled multiplication visits several independent sites in each row.
+  // Keep the validated rotation and final instruction, never operand data.
+  // Physical execute translation is rechecked even on a cache hit.
+  struct MulxAdxCode {
+    std::uint64_t physical=0, version=0;
+    std::array<std::uint8_t,6> last{};
+    unsigned rotation=0;
+  };
+  std::array<MulxAdxCode,16> mulx_adx_code_cache_{};
+  unsigned mulx_adx_code_cache_next_ = 0;
   struct {
     std::array<std::uint64_t,2> physical{}, version{};
     sha256_loop::OperandOffsets offsets{};

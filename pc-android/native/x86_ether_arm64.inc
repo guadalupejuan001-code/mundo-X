@@ -42,6 +42,9 @@ inline unsigned Cpu::try_ether_arm64_block(unsigned budget, std::unique_lock<std
     if (bus || scan_loop_batch_candidate() || forward_copy_loop_batch_candidate() ||
         wide_multiply_loop_batch_candidate() || rotate_xor_loop_batch_candidate() ||
         affine_ram_rotate_loop_candidate() || pe_checksum_loop_batch_candidate()) break;
+#if defined(MUNDO_X_ETHER_CHAIN_CI_HANDOFF) && MUNDO_X_ETHER_CHAIN_CI_HANDOFF
+    if (ci_mulsub32_loop_candidate()) break;
+#endif
   }
   return completed;
 #else
@@ -66,7 +69,7 @@ inline unsigned Cpu::try_register_projection(unsigned budget, EtherLoopWork::Clo
 
 inline unsigned Cpu::ether_arm64_loop_length(EtherLoopAccess access) const noexcept {
 #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
-  if (const auto* entry = cached_ether_arm64_work(access, true, eip)) return entry->block.count;
+  if (const auto* entry = cached_ether_arm64_work(access, true, eip)) return entry->block().count;
 #else
   (void)access;
 #endif
@@ -77,9 +80,9 @@ inline unsigned Cpu::ether_arm64_resident_block_length(bool& reads_ram) const no
   reads_ram = false;
 #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
   if (const auto* entry = cached_ether_arm64_work(EtherLoopAccess::ResidentRam, false, eip)) {
-    if (entry->block.register_only || ether_arm64_resident_reads_) {
-      reads_ram = !entry->block.register_only;
-      return entry->block.count;
+    if (entry->block().register_only || ether_arm64_resident_reads_) {
+      reads_ram = !entry->block().register_only;
+      return entry->block().count;
     }
   }
 #endif
@@ -111,7 +114,7 @@ inline void Cpu::EtherLoopWork::run(Clock::time_point deadline) noexcept {
       rounds_ = 0;
       return;
     }
-    rounds_ += entry_->block.repeats ? rounds - frame_.loop_remaining : 1;
+    rounds_ += entry_->block().repeats ? rounds - frame_.loop_remaining : 1;
     if (outcome_ == 1) return;
   }
 #else
@@ -122,7 +125,7 @@ inline void Cpu::EtherLoopWork::run(Clock::time_point deadline) noexcept {
 inline Cpu::EtherLoopWork::InstructionView Cpu::EtherLoopWork::instruction_at(unsigned step) const noexcept {
 #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
   if (entry_ && rounds_) {
-    const auto& op = entry_->block.instructions[step % entry_->block.count];
+    const auto& op = entry_->block().instructions[step % entry_->block().count];
     return {entry_->rip + op.begin, entry_->bytes.data() + op.begin, op.end - op.begin};
   }
 #else
@@ -154,8 +157,8 @@ inline bool Cpu::prepare_ether_arm64_work(unsigned budget, EtherLoopWork& work, 
       (await_user_probe_gate_ && user_probe_enabled_->load(std::memory_order_acquire))) return false;
   const bool resident_only = access == EtherLoopAccess::ResidentRam;
   const auto* entry = cached_ether_arm64_work(access, !ParallelRead, rip);
-  if (!entry || budget < entry->block.count || entry->cr3 != cr3 || entry->cpl != cpl()) return false;
-  if (resident_only && !entry->block.register_only && !ether_arm64_resident_reads_) return false;
+  if (!entry || budget < entry->block().count || entry->cr3 != cr3 || entry->cpl != cpl()) return false;
+  if (resident_only && !entry->block().register_only && !ether_arm64_resident_reads_) return false;
   try {
     bool ordinary_page = false;
     const auto physical = resident_only ? translate_instruction<true, true>(rip, ordinary_page, true)
@@ -163,22 +166,22 @@ inline bool Cpu::prepare_ether_arm64_work(unsigned budget, EtherLoopWork& work, 
     const auto version = memory.code_page_version(physical);
     const auto epoch = memory.page_table_epoch();
     if (physical != entry->physical || !version || version != entry->code_version || !epoch ||
-        (!ordinary_page && !bulk_ram_range(physical, entry->block.size))) return false;
-    const auto& last = entry->block.instructions[entry->block.count - 1];
+        (!ordinary_page && !bulk_ram_range(physical, entry->block().size))) return false;
+    const auto& last = entry->block().instructions[entry->block().count - 1];
     decoded_.reserve(last.end - last.begin);
     work.frame_.regs = regs;
     work.frame_.cpu = this;
-    if (entry->block.reads_segment) {
+    if (entry->block().reads_segment) {
       work.frame_.fs_base = fs_base;
       work.frame_.gs_base = gs_base;
     }
     work.frame_.read = resident_only ? &Cpu::ether_arm64_read<true, true> : &Cpu::ether_arm64_read<true>;
-    work.frame_.reuse_resident_reads = ether_arm64_resident_reads_ && !entry->block.register_only;
+    work.frame_.reuse_resident_reads = ether_arm64_resident_reads_ && !entry->block().register_only;
     work.frame_.resident_ram_unavailable = false;
     work.frame_.resident = {};
     work.frame_.resident_read_hits = work.frame_.resident_read_misses = work.frame_.ram_read_callbacks = 0;
     work.frame_.state_vector_rounds = 0;
-    work.round_limit_ = entry->block.repeats ? budget / entry->block.count : 1;
+    work.round_limit_ = entry->block().repeats ? budget / entry->block().count : 1;
     work.code_version_ = version;
     work.page_epoch_ = epoch;
     work.entry_ = entry;
@@ -248,7 +251,7 @@ inline Cpu::EtherSuperposedPaths Cpu::try_ether_superposed_paths(unsigned budget
   std::array<bool, 16> modified{};
   for (unsigned i = 0; i < paths; ++i) {
     if (!prepare_ether_arm64_work<true>(budget, work[i], EtherLoopAccess::Registers, rip[i])) return {};
-    const auto& block = work[i].entry_->block;
+    const auto& block = work[i].entry_->block();
     const auto last = block.instructions[block.count - 1].kind;
     if (block.repeats || last == ether_arm64::Instruction::ConditionalMove ||
         last == ether_arm64::Instruction::SignedMultiply) return {};
@@ -305,7 +308,7 @@ inline Cpu::EtherSuperposedPaths Cpu::try_ether_superposed_paths(unsigned budget
     for (const auto& candidate : work) {
       if (!candidate.outcome_ || candidate.rounds_ != 1 || candidate.frame_.regs[omitted] != regs[omitted])
         return {};
-      evaluated += candidate.entry_->block.count;
+      evaluated += candidate.entry_->block().count;
     }
     state.set_coherent(std::move(output));
     const auto& chosen = state.branches()[selected];
@@ -428,7 +431,7 @@ inline Cpu::EtherJointCompile Cpu::compile_ether_joint_pair(
         EtherLoopWork work;
         if (!prepare_ether_arm64_work<true>(remaining, work, EtherLoopAccess::Registers, rip)) break;
         const auto label = paths * static_cast<unsigned>(candidates[path].size()) + path;
-        const auto& block = work.entry_->block;
+        const auto& block = work.entry_->block();
         Block compact;
         Joint::Branch input;
         if (!prepare_block(block, label, compact, input.ket)) break;
@@ -463,7 +466,7 @@ inline Cpu::EtherJointCompile Cpu::compile_ether_joint_pair(
 
     const auto workers = std::forward<Dispatch>(dispatch)([&](unsigned path) {
       for (auto& candidate : candidates[path]) {
-        const auto& original = candidate.work.entry_->block;
+        const auto& original = candidate.work.entry_->block();
         const ether_arm64::Emitter emitter(candidate.compact);
         const auto original_words = ether_arm64::Emitter(original).words().size();
         if (emitter.words().size() >= original_words) return;
@@ -511,7 +514,7 @@ inline Cpu::EtherJointCompile Cpu::compile_ether_joint_pair(
 }
 
 inline bool Cpu::ether_joint_pair_ready(const ether_arm64::Cache::Entry& entry, unsigned budget) const noexcept {
-  const auto& block = entry.block;
+  const auto& block = entry.block();
   if (entry.joint_checked || !block.long_mode || block.repeats || !block.register_only ||
       block.count + 2 > budget ||
       block.instructions[block.count - 1].kind != ether_arm64::Instruction::Conditional) return false;
@@ -519,9 +522,9 @@ inline bool Cpu::ether_joint_pair_ready(const ether_arm64::Cache::Entry& entry, 
   if (fallthrough == block.target) return false;
   for (const auto rip : {fallthrough, block.target}) {
     const auto* next = ether_arm64_cache_->find_compiled(rip);
-    if (!next || !next->block.register_only || next->block.repeats ||
-        next->block.flag_op != ether_arm64::Instruction::Add || !next->block.long_mode ||
-        next->block.count > budget - block.count || next->cr3 != cr3 || next->cpl != cpl() ||
+    if (!next || !next->block().register_only || next->block().repeats ||
+        next->block().flag_op != ether_arm64::Instruction::Add || !next->block().long_mode ||
+        next->block().count > budget - block.count || next->cr3 != cr3 || next->cpl != cpl() ||
         !next->code_version || memory.code_page_version(next->physical) != next->code_version) return false;
   }
   return true;
@@ -547,8 +550,8 @@ inline const ether_arm64::Cache::Entry* Cpu::cached_ether_arm64_work(EtherLoopAc
   if (!set) return nullptr;
   for (const auto& entry : set->entries)
     if (entry.occupied && entry.rip == rip && entry.code &&
-        (!loop_only || (entry.block.repeats && !entry.block.uses_add_rotate_zero_condition())) &&
-        (entry.block.register_only || (access != EtherLoopAccess::Registers && !entry.block.writes))) return &entry;
+        (!loop_only || (entry.block().repeats && !entry.block().uses_add_rotate_zero_condition())) &&
+        (entry.block().register_only || (access != EtherLoopAccess::Registers && !entry.block().writes))) return &entry;
   return nullptr;
 }
 
@@ -629,7 +632,7 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry, 
     ++ether_arm64_stats_.ram_view_conflicts;
     return 0;
   }
-  off_bus_steps = (rounds - 1 - frame.loop_remaining) * entry.block.count;
+  off_bus_steps = (rounds - 1 - frame.loop_remaining) * entry.block().count;
   return outcome;
 }
 
@@ -649,7 +652,7 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
   const auto& lookup = *found;
   auto& entry = lookup.entry;
   // An unpaged unsupported block only depends on the identity-mapped bytes.
-  if (!long_mode && entry.checked_bytes && !entry.block.long_mode && !entry.block.can_translate() &&
+  if (!long_mode && entry.checked_bytes && !entry.long_mode && !entry.has_block() &&
       entry.code_version && entry.code_version == memory.code_page_version(eip)) {
     ++ether_arm64_stats_.code_version_hits;
     return 0;
@@ -669,7 +672,7 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
     const auto privilege = cpl();
     const bool same_mapping = entry.checked_bytes && entry.physical == physical &&
                               entry.cr3 == cr3 && entry.cpl == privilege &&
-                              entry.block.long_mode == long_mode;
+                              entry.long_mode == long_mode;
     const auto version = memory.code_page_version(physical);
     if (same_mapping && version && version == entry.code_version) {
       ++ether_arm64_stats_.code_version_hits;
@@ -686,10 +689,10 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
           memory.read_block(physical + length, actual.data() + length, width - length);
           ether_arm64_stats_.code_bytes_read += width - length;
         }
-        entry.block = ether_arm64::decode_jit(actual.data(), width, eip, long_mode, true);
-        if (entry.block.rejected) ++ether_arm64_stats_.unsupported_block_fallbacks;
-        entry.state_vector = ether_arm64::RegisterStateVector::build(entry.block);
-        entry.checked_bytes = entry.block.can_translate() ? entry.block.size : width;
+        const auto decoded = ether_arm64::decode_jit(actual.data(), width, eip, long_mode, true);
+        if (decoded.rejected) ++ether_arm64_stats_.unsupported_block_fallbacks;
+        ether_arm64_cache_->remember_decoded(entry, decoded);
+        entry.checked_bytes = decoded.can_translate() ? decoded.size : width;
         entry.physical = physical;
         entry.cr3 = cr3;
         entry.cpl = privilege;
@@ -697,11 +700,11 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
       }
       entry.code_version = memory.watch_code_page(physical);
     }
-    if (!entry.block.can_translate() || entry.block.count > budget) return 0;
+    if (!entry.has_block() || entry.block().count > budget) return 0;
     if (projection_only && entry.state_vector.counter == ether_arm64::RegisterStateVector::kRegisters) return 0;
     if (!entry.code) {
       const auto start = std::chrono::steady_clock::now();
-      entry.code.build(ether_arm64_cache_->code_arena(), entry.block, ether_arm64_resident_reads_);
+      entry.code.build(ether_arm64_cache_->code_arena(), entry.block(), ether_arm64_resident_reads_);
       ether_arm64_stats_.native_compile_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - start).count();
       ++ether_arm64_stats_.translated;
@@ -718,7 +721,7 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
       }
     }
 
-    const auto& block = active->block;
+    const auto& block = active->block();
     const auto& last = block.instructions[block.count - 1];
     if (!bus && !projection_only && ether_branch_mode_ == EtherBranchMode::Prepare &&
         ether_joint_pair_ready(*active, budget) && EtherLoopWork::Clock::now() < deadline) {
@@ -759,8 +762,8 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
       auto*& next = active->links[edge];
       if (!next || !next->occupied || next->rip != rip || !next->code)
         next = ether_arm64_cache_->find_compiled(rip);
-      return next && next->block.chainable() && next->block.count <= budget - block.count &&
-          next->cr3 == cr3 && next->cpl == privilege && next->block.long_mode == long_mode;
+      return next && next->block().chainable() && next->block().count <= budget - block.count &&
+          next->cr3 == cr3 && next->cpl == privilege && next->block().long_mode == long_mode;
     };
     // Avoid a native-to-C++ edge callback when no possible successor can be
     // chained. Mixed pointer/RAM loops should keep their inexpensive exit.
@@ -902,9 +905,15 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
       cpu.ether_arm64_stats_.chain_steps += retired;
     }
     if (frame->chain_remaining < 2 || !cpu.ether_arm64_dispatch_ready()) return nullptr;
+#if defined(MUNDO_X_ETHER_CHAIN_CI_HANDOFF) && MUNDO_X_ETHER_CHAIN_CI_HANDOFF
+    // A/B-only dispatch experiment. Retire this block normally, then let the
+    // existing exact CI loop recognizer inspect the next RIP outside a chain.
+    // The default build keeps the previous chaining behavior.
+    if (cpu.ci_mulsub32_loop_candidate()) return nullptr;
+#endif
     if (frame->chain_serial && cpu.ether_branch_mode_ == EtherBranchMode::Live &&
-        current->block.long_mode &&
-        current->block.instructions[current->block.count - 1].kind == ether_arm64::Instruction::Conditional)
+        current->block().long_mode &&
+        current->block().instructions[current->block().count - 1].kind == ether_arm64::Instruction::Conditional)
       return nullptr;
 
     // Validate the cached edge's identity even when its slot has been reused.
@@ -912,9 +921,9 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
     auto& link = current->links[cpu.ip_written_ ? 1 : 0];
     if (!link || !link->occupied || link->rip != cpu.eip || !link->code)
       link = cpu.ether_arm64_cache_->find_compiled(cpu.eip);
-    if (!link || !link->block.chainable() || link->block.count > frame->chain_remaining) return nullptr;
+    if (!link || !link->block().chainable() || link->block().count > frame->chain_remaining) return nullptr;
     if (link->cr3 != cpu.cr3 || link->cpl != cpu.cpl() ||
-        link->block.long_mode != cpu.is_long_mode() || !link->code_version ||
+        link->block().long_mode != cpu.is_long_mode() || !link->code_version ||
         cpu.memory.code_page_version(link->physical) != link->code_version) {
       ++cpu.ether_arm64_stats_.chain_guard_exits;
       return nullptr;
@@ -922,7 +931,7 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
     constexpr auto offset_mask = std::uint64_t(MemoryFabric::kPageSize - 1);
     bool ordinary_page = false;
     auto physical = cpu.eip;
-    if (link->block.long_mode) {
+    if (link->block().long_mode) {
       // Register-only links retain the bus grant. For the same virtual page,
       // the current block's validated mapping is still usable at this epoch.
       if ((link->rip & ~offset_mask) == (current->rip & ~offset_mask) &&
@@ -934,7 +943,7 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
       }
     }
     if (physical != link->physical ||
-        (!ordinary_page && !cpu.bulk_ram_range(physical, link->block.size))) {
+        (!ordinary_page && !cpu.bulk_ram_range(physical, link->block().size))) {
       ++cpu.ether_arm64_stats_.chain_guard_exits;
       return nullptr;
     }
@@ -943,7 +952,7 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
         cpu.ether_joint_pair_ready(*link, frame->chain_remaining)) return nullptr;
     // Prepare retirement storage before native execution. Allocation failure
     // therefore cannot expose partially retired guest registers.
-    const auto& last = link->block.instructions[link->block.count - 1];
+    const auto& last = link->block().instructions[link->block().count - 1];
     cpu.decoded_.reserve(last.end - last.begin);
     cpu.ether_arm64_cache_->touch(*link);
     ++cpu.ether_arm64_stats_.hits;
@@ -960,7 +969,7 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
 inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry& entry,
                                              const ether_arm64::Frame& frame, unsigned rounds,
                                              unsigned outcome, bool direct_regs, bool private_frame) {
-  const auto& block = entry.block;
+  const auto& block = entry.block();
   const auto& last = block.instructions[block.count - 1];
   const auto origin = entry.rip;
   const auto long_mode = block.long_mode;
