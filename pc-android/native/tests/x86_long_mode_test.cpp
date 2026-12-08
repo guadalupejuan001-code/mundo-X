@@ -1,11 +1,13 @@
-#include "../x86_cpu.hpp"
+#include "../pc_machine.hpp"
 #include "../long_mode_guest.hpp"
 
+#include <chrono>
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using cosmic_pc::Cpu;
@@ -30,10 +32,12 @@ void program(Cpu& cpu, std::initializer_list<std::uint8_t> code, std::uint64_t a
   cpu.eip = address; cpu.halted = false; cpu.fault.reset();
   for (const auto b : code) cpu.memory[address++] = b;
 }
-std::set<std::string> boot(Cpu& cpu) {
+std::set<std::string> boot(Cpu& cpu, bool seeded = false) {
   const auto disk = cosmic_pc::long_mode_boot_disk();
   check(disk.size() == 512 && disk[510] == 0x55 && disk[511] == 0xaa, "real boot-sector signature");
-  cpu.memory.reset_zero(); cpu.reset();
+  cpu.memory.reset_zero();
+  if (seeded) cpu.memory.configure_seeded_field(0, 1U << 20, true);
+  cpu.reset();
   cpu.memory.write_block(0x7c00, disk.data(), disk.size());
   cpu.interrupt_hook = [](Cpu& c, std::uint8_t vector) {
     if (vector != 0x15 || c.reg16(Cpu::EAX) != 0x2401) c.fail("unexpected BIOS service in x64 guest test");
@@ -90,6 +94,129 @@ void boot_and_register_tests() {
   check(cpu.regs[Cpu::EAX] == cpu.cr0, "SMSW r32 in long mode copies all32 CR0 bits and clears high32");
   program(cpu, {0x48,0x0f,0x01,0xe0,0xf4}); cpu.regs[Cpu::EAX] = UINT64_MAX; run(cpu);
   check(cpu.regs[Cpu::EAX] == cpu.cr0, "SMSW r64 in long mode preserves PG in the returned value");
+}
+
+void expanded_physical_ram() {
+  constexpr auto high = 64ULL << 30;
+  constexpr auto frame = high + 0x7000;
+  constexpr auto logical = 0x200ff8;
+  constexpr auto payload = 0xf1e2d3c4b5a69788ULL;
+  Cpu cpu(high + 0x8000, 64 * 4096);
+  boot(cpu);
+  program(cpu, {0x0f, 0xa2, 0xf4});
+  cpu.regs[Cpu::EAX] = 0x80000008U;
+  run(cpu);
+  check(cpu.regs[Cpu::EAX] == (37U | (48U << 8)), "CPUID physical width covers all 64 GiB");
+
+  cpu.write64(high, (high + 0x1000) | 3);
+  cpu.write64(high + 0x1000, (high + 0x2000) | 3);
+  cpu.write64(high + 0x2000, 0xe3); // Preserve the low identity map used by the code.
+  cpu.write64(high + 0x2008, (high + 0x3000) | 3);
+  cpu.write64(high + 0x3000, frame | 3);
+  const auto low = cpu.read64(0x7ff8);
+  cpu.enable_page_translation_cache();
+  program(cpu, {0x0f,0x22,0xd8, 0x48,0x89,0x1f, 0x48,0x8b,0x0f, 0x48,0x8b,0x17, 0xf4});
+  cpu.regs[Cpu::EAX] = high;
+  cpu.regs[Cpu::EBX] = payload;
+  cpu.regs[Cpu::EDI] = logical;
+  run(cpu);
+  check(cpu.cr3 == high && cpu.read64(frame + 0xff8) == payload && cpu.read64(0x7ff8) == low &&
+        cpu.regs[Cpu::ECX] == payload && cpu.regs[Cpu::EDX] == payload && cpu.page_translation_hits,
+        "A guest must walk, cache and read/write high physical addresses without aliasing");
+
+  cpu.idtr = {0, 0};
+  cpu.write64(high + 0x3000, (1ULL << 37) | frame | 3);
+  program(cpu, {0x48,0x8b,0x0f});
+  expect_fault(cpu, FaultCode::PageFault, "An address bit beyond CPUID width is reserved");
+  check(cpu.fault->error_code == 9 && cpu.cr2 == logical, "The page fault must report P/RSVD");
+
+  program(cpu, {0x0f,0x22,0xd8});
+  cpu.regs[Cpu::EAX] = 1ULL << 37;
+  expect_fault(cpu, FaultCode::ProtectionFault, "CR3 must reject bits beyond CPUID width");
+  check(cpu.cr3 == high, "Failed CR3 write must leave the live translation root intact");
+}
+
+void one_gib_pages() {
+  constexpr auto gib = 1ULL << 30;
+  constexpr auto high = 64 * gib;
+  constexpr auto data = gib + 0x1000;
+  constexpr auto pdpt_entry = 0x2008;
+  constexpr auto large_page = 0x1083U; // PAT, PS, R/W and P.
+  constexpr auto pattern = 0xf1e2d3c4b5a69788ULL;
+  Cpu cpu(high + 0x8000, 64 * 4096);
+  cpu.use_windows_x64_profile();
+  boot(cpu);
+  cpu.idtr = {0, 0};
+  cpu.enable_page_translation_cache();
+  program(cpu, {0x0f,0xa2});
+  cpu.regs[Cpu::EAX] = 0x80000001U;
+  one(cpu);
+  check((cpu.regs[Cpu::EDX] & (1U << 26)) != 0, "Windows advertises IA-32e 1-GiB pages");
+
+  cpu.write64(pdpt_entry, high | large_page);
+  cpu.write64(high + 0x1000, pattern);
+  cpu.regs[Cpu::EBX] = data;
+  program(cpu, {0x48,0x8b,0x03}); // MOV RAX,[RBX].
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == pattern && cpu.read64(pdpt_entry) == (high | large_page | 0x20),
+        "1-GiB read honors high physical bits, PAT, and accessed bit");
+  cpu.regs[Cpu::EAX] = ~pattern;
+  program(cpu, {0x48,0x89,0x03,0x48,0x8b,0x0b,0x48,0x8b,0x13,0xf4});
+  run(cpu);
+  check(cpu.read64(high + 0x1000) == ~pattern && cpu.regs[Cpu::ECX] == ~pattern &&
+        cpu.regs[Cpu::EDX] == ~pattern && cpu.page_translation_hits != 0 &&
+        cpu.read64(pdpt_entry) == (high | large_page | 0x60),
+        "1-GiB write dirties, then reuses the cached physical translation");
+  cpu.write64(pdpt_entry, (2 * gib) | large_page);
+  cpu.write64(2 * gib + 0x1000, pattern);
+  program(cpu, {0x48,0x8b,0x03});
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == pattern, "PDPTE replacement invalidates the cached 1-GiB translation");
+
+  cpu.write64(pdpt_entry + 8, (4 * gib) | large_page);
+  cpu.write32(3 * gib - 4, 0x76543210U);
+  cpu.write32(4 * gib, 0xfedcba98U);
+  cpu.regs[Cpu::EBX] = 2 * gib - 4;
+  program(cpu, {0x48,0x8b,0x03});
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == 0xfedcba9876543210ULL,
+        "a single operand spans two noncontiguous 1-GiB mappings");
+  cpu.write64(pdpt_entry + 8, 0);
+  program(cpu, {0x48,0x8b,0x03});
+  const auto before = cpu.regs[Cpu::EAX];
+  expect_fault(cpu, FaultCode::PageFault, "missing next 1-GiB mapping");
+  check(cpu.cr2 == 2 * gib && cpu.fault->error_code == 0 && cpu.regs[Cpu::EAX] == before,
+        "crossing a missing mapping reports exact CR2 and preserves the destination");
+
+  cpu.regs[Cpu::EBX] = data;
+  cpu.write64(pdpt_entry, (2 * gib) | large_page | (1U << 29));
+  program(cpu, {0x48,0x8b,0x03});
+  expect_fault(cpu, FaultCode::PageFault, "reserved address bits in a 1-GiB leaf");
+  check(cpu.cr2 == data && cpu.fault->error_code == 9, "misaligned 1-GiB leaf records P and RSVD");
+  cpu.write64(pdpt_entry, (2 * gib) | (large_page & ~2U));
+  program(cpu, {0x48,0x89,0x03});
+  expect_fault(cpu, FaultCode::PageFault, "CR0.WP protects a read-only 1-GiB leaf");
+  check(cpu.fault->error_code == 3, "read-only 1-GiB leaf records P and W/R");
+  cpu.efer |= 1U << 11;
+  cpu.write64(pdpt_entry, (2 * gib) | large_page | (1ULL << 63));
+  program(cpu, {0x90});
+  cpu.eip = data;
+  expect_fault(cpu, FaultCode::PageFault, "NX protects a 1-GiB leaf");
+  check(cpu.fault->error_code == 17, "NX 1-GiB leaf records P and I/D");
+
+  cpu.use_windows_x64_profile(false);
+  program(cpu, {0x0f,0xa2});
+  cpu.regs[Cpu::EAX] = 0x80000001U;
+  one(cpu);
+  check((cpu.regs[Cpu::EDX] & (1U << 26)) == 0, "generic profile keeps 1-GiB pages unavailable");
+  cpu.write64(pdpt_entry, (2 * gib) | large_page);
+  program(cpu, {0x48,0x8b,0x03});
+  // CPUID overwrote RBX.
+  cpu.regs[Cpu::EBX] = data;
+  expect_fault(cpu, FaultCode::PageFault, "generic profile reserves PS in a PDPTE");
+  check(cpu.cr2 == data && cpu.fault->error_code == 9,
+        "unadvertised 1-GiB page reports a reserved-bit fault");
+  std::cout << "WIN10_X64_1G_PAGING_PASS high_address=1 ad=1 cache=1 page_boundary=1 wp=1 nx=1\n";
 }
 
 void multibyte_nops() {
@@ -432,6 +559,24 @@ void instruction_page_fetch() {
   check(cpu.cr2 == 0xb000 && cpu.fault->error_code == 16,
         "missing continuation page must keep the exact execute fault");
 
+  program(cpu, {0x48,0xb8,0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef});
+  cpu.instruction_page_hits = 0;
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == 0xefcdab8967452301ULL && cpu.eip == 0xa00a &&
+        cpu.last_decoded_bytes().size() == 10 && cpu.instruction_page_hits == 9,
+        "contiguous immediate fetch changed the value, RIP, trace bytes or fetch accounting");
+
+  program(cpu, {0xb8,0x01,0x02}, 0xaffd);
+  expect_fault(cpu, FaultCode::PageFault, "a split immediate must fault on its next page");
+  check(cpu.cr2 == 0xb000 && cpu.fault->error_code == 16 &&
+        cpu.fault->bytes == std::vector<std::uint8_t>({0xb8,0x01,0x02}),
+        "split immediate must preserve every byte before the missing page");
+
+  program(cpu, {0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40,0x40,0xb8,1,2,3,4});
+  expect_fault(cpu, FaultCode::InvalidInstruction, "an immediate cannot extend an instruction past 15 bytes");
+  check(cpu.fault->bytes.size() == 15 && cpu.fault->bytes.back() == 3,
+        "overlength immediate must preserve the first 15 decoded bytes");
+
   program(cpu, {0x66,0x0f,0x1f,0xc0,0xf4});
   cpu.mmio_claim_hook = [](std::uint64_t address) { return address == 0xa001; };
   cpu.mmio_range_claim_hook = [](std::uint64_t address, std::size_t count) {
@@ -448,24 +593,34 @@ void instruction_page_fetch() {
         "instruction fetch on a device page must use exact byte callbacks");
 }
 
+constexpr std::array<std::uint8_t, 22> scan_program{
+    0x44,0x8d,0x40,0x01,0x48,0xff,0xc2,0x41,0x8b,0xc0,
+    0x41,0x89,0x81,0xd8,0x2e,0,0,0x80,0x3a,0xe8,0x75,0xea};
+constexpr auto scan_loop = 0xa000U, scan_output = 0x100d8U;
+
+void start_scan(Cpu& cpu, std::uint64_t source, std::uint64_t loop = scan_loop) {
+  cpu.halted = false;
+  cpu.eip = loop;
+  cpu.regs[Cpu::EAX] = 0xff000000ffffff5eULL; // Exercise wrap and zero-extension.
+  cpu.regs[Cpu::EDX] = source - 1;
+  cpu.regs[Cpu::R9] = scan_output - 0x2ed8;
+  cpu.eflags = 2 | Cpu::DF;
+}
+
 void scanned_boot_loop() {
   constexpr std::uint64_t loop = 0x2a52a9a4;
   constexpr std::uint64_t physical = 0x400000 + (loop & 0x1fffff);
-  constexpr std::uint64_t source = 0xcfe0, dest = 0x100d8;
+  constexpr std::uint64_t source = 0xcfe0;
   constexpr unsigned offset = 211;
   const auto setup = [&](Cpu& cpu, bool accelerated) {
     boot(cpu);
     cpu.enable_page_translation_cache(accelerated);
     cpu.write64(0x3000 + 8 * (loop >> 21), 0x400083);
-    program(cpu, {0x44,0x8d,0x40,0x01,0x48,0xff,0xc2,0x41,0x8b,0xc0,
-                  0x41,0x89,0x81,0xd8,0x2e,0,0,0x80,0x3a,0xe8,0x75,0xea,0xf4}, physical);
+    cpu.memory.write_block(physical, scan_program.data(), scan_program.size());
+    cpu.write8(physical + scan_program.size(), 0xf4);
     cpu.memory.fill(source, 0x8c, offset + 8);
     cpu.write8(source + offset, 0xe8);
-    cpu.eip = loop;
-    cpu.regs[Cpu::EAX] = 0xff000000ffffff5eULL; // Exercise wrap and zero-extension.
-    cpu.regs[Cpu::EDX] = source - 1;
-    cpu.regs[Cpu::R9] = dest - 0x2ed8;
-    cpu.set_flag(Cpu::DF, true);
+    start_scan(cpu, source, loop);
   };
   Cpu scalar(8U << 20), fast(8U << 20);
   setup(scalar, false);
@@ -481,9 +636,10 @@ void scanned_boot_loop() {
     }
   }
   run(scalar, 1500);
-  check(accelerated_steps > 1000 && fast.halted && fast.instructions == scalar.instructions &&
+  check(accelerated_steps > 1000 && fast.scan_loop_iterations() * 6 == accelerated_steps &&
+        fast.halted && fast.instructions == scalar.instructions &&
         fast.regs == scalar.regs && fast.eflags == scalar.eflags && fast.eip == scalar.eip &&
-        fast.read32(dest) == scalar.read32(dest) && fast.regs[Cpu::EDX] == source + offset,
+        fast.read32(scan_output) == scalar.read32(scan_output) && fast.regs[Cpu::EDX] == source + offset,
         "scan must preserve the reported loop's byte, flags, registers and RIP");
   setup(fast, true);
   for (unsigned i = 0; i < 6; ++i) one(fast);
@@ -491,6 +647,468 @@ void scanned_boot_loop() {
   fast.write8(physical + 19, 0x42);
   check(fast.try_scan_loop_batch(96) == 0 && fast.instructions == before,
         "rewritten instruction bytes must invalidate the scan pattern");
+}
+
+void scan_large_mapping() {
+  constexpr auto linear = 0x400000U, physical = 0x600000U, source = 0x1f80U;
+  constexpr auto match = source + 0x1150U;
+  const auto setup = [&](Cpu& cpu) {
+    boot(cpu);
+    cpu.enable_page_translation_cache();
+    cpu.write64(0x3010, physical | 0x83);
+    cpu.idtr = {0, 0};
+    cpu.memory.write_block(scan_loop, scan_program.data(), scan_program.size());
+    cpu.write8(scan_loop + scan_program.size(), 0xf4);
+  };
+  const auto seed = [](Cpu& cpu, std::uint64_t input) {
+    start_scan(cpu, input);
+    for (unsigned i = 0; i < 6; ++i) one(cpu);
+  };
+  Cpu fast(8U << 20), scalar(8U << 20);
+  setup(fast);
+  setup(scalar);
+  fast.write8(physical + match, 0xe8);
+  scalar.write8(physical + match, 0xe8);
+  const auto steps = 6 * (match - source + 1);
+  seed(fast, linear + source);
+  check(fast.try_scan_loop_batch(steps) == steps - 6 && fast.flag(Cpu::ZF),
+        "one scan must traverse 4-KiB boundaries inside a 2-MiB mapping");
+  one(fast);
+  start_scan(scalar, linear + source);
+  run(scalar, steps + 1);
+  check(fast.halted && fast.instructions == scalar.instructions && fast.regs == scalar.regs &&
+        fast.eflags == scalar.eflags && fast.eip == scalar.eip &&
+        fast.read32(scan_output) == scalar.read32(scan_output), "large scan changed x86 state");
+
+  setup(fast);
+  constexpr auto end = linear + (2U << 20);
+  seed(fast, end - 128);
+  check(fast.try_scan_loop_batch(2000) == 127 * 6 && fast.regs[Cpu::EDX] == end - 1 &&
+        fast.try_scan_loop_batch(2000) == 0,
+        "the next large mapping must be verified independently");
+  for (unsigned i = 0; i < 4; ++i) one(fast);
+  expect_fault(fast, FaultCode::PageFault, "scan beyond the 2-MiB mapping");
+  check(fast.cr2 == end, "scan must fault on the original linear address");
+
+  setup(fast);
+  const auto device = physical + 0x2000U + 5;
+  fast.mmio_claim_hook = [&](std::uint64_t address) { return address == device; };
+  fast.mmio_range_claim_hook = [&](std::uint64_t address, std::size_t count) {
+    return address <= device && device - address < count;
+  };
+  unsigned reads = 0;
+  fast.mmio_read_hook = [&](std::uint64_t) -> std::optional<std::uint8_t> {
+    ++reads;
+    return 0xe8;
+  };
+  seed(fast, linear + source);
+  check(fast.try_scan_loop_batch(2000) == 127 * 6 && !reads &&
+        fast.try_scan_loop_batch(2000) == 0, "wide scan must leave MMIO to the scalar path");
+  run(fast, 40);
+  check(reads == 1 && fast.regs[Cpu::EDX] == linear + 0x2005U,
+        "MMIO must be read once and stop the original guest scan");
+}
+
+void scan_directory_records() {
+  // The directory scan executes 8, 11, 14 or 16 instructions per entry,
+  // depending on where the key comparison fails and whether it exits.
+  constexpr std::array<std::uint8_t, 49> scan{
+      0x48,0x8b,0x41,0x1e,0x48,0x3b,0x02,0x75,0x18,0x48,0x8b,0x41,0x26,0x48,0x3b,0x42,0x08,0x75,0x0e,
+      0x8b,0x41,0x2e,0x3b,0x42,0x10,0x75,0x06,0xf6,0x41,0x07,0x01,0x74,0x10,0x48,0x8d,0x41,0x32,
+      0x48,0x3b,0x47,0x38,0x48,0x1b,0xc9,0x48,0x23,0xc8,0x75,0xcf};
+  constexpr std::array<std::uint8_t, 20> key{
+      0xa1,0x7b,0x44,0x09,0x91,0x1c,0x2e,0xac,0x96,0x31,0xe1,0x30,0xf5,0x7b,0x06,0x03,1,2,3,4};
+  constexpr std::uint64_t key_address = 0xd000, record_end = 0xd838;
+  std::array<std::uint8_t, 4096> dense;
+  std::uint32_t noise = 0x291d850f;
+  for (auto& byte : dense) {
+    noise = 1664525U * noise + 1013904223U;
+    byte = noise >> 24;
+  }
+  const auto setup = [&](Cpu& cpu, std::uint64_t start, unsigned count, bool seeded = false) {
+    boot(cpu, seeded);
+    cpu.memory.enable_code_page_versions(true);
+    cpu.enable_page_translation_cache();
+    cpu.memory.write_block(scan_loop, dense.data(), dense.size());
+    cpu.memory.write_block(scan_loop, scan.data(), scan.size());
+    cpu.write8(scan_loop + scan.size(), 0xf4);
+    cpu.memory.write_block(key_address, key.data(), key.size());
+    cpu.write64(record_end, start + 50 * count);
+    if (seeded) {
+      cpu.memory.write_block(start & ~4095ull, dense.data(), dense.size());
+      for (unsigned i = 0; i < count; ++i) cpu.write8(start + i * 50 + 7, 0);
+    }
+    for (unsigned i = 1; i < 5 && i < count; ++i) {
+      const auto record = start + 50 * i;
+      cpu.memory.write_block(record + 30, key.data(), key.size());
+      if (i == 1) cpu.write8(record + 38, 0x55);
+      if (i == 2) cpu.write8(record + 46, 0x55);
+      if (i == 3) cpu.write8(record + 7, 1);
+    }
+    cpu.eip = scan_loop;
+    cpu.halted = false;
+    cpu.eflags = 2 | Cpu::DF | Cpu::AF;
+    cpu.regs[Cpu::EAX] = 0x12345678ffffffffULL;
+    cpu.regs[Cpu::ECX] = start;
+    cpu.regs[Cpu::EDX] = key_address;
+    cpu.regs[Cpu::EDI] = record_end - 0x38;
+    for (unsigned i = 0; i < 8; ++i) one(cpu);
+    check(cpu.eip == scan_loop, "directory scan backedge");
+  };
+  const auto equivalent = [](const Cpu& fast, const Cpu& scalar) {
+    return fast.regs == scalar.regs && fast.eip == scalar.eip && fast.eflags == scalar.eflags &&
+        fast.instructions == scalar.instructions;
+  };
+  Cpu fast(8U << 20), scalar(8U << 20);
+  setup(fast, 0xe000, 80);
+  setup(scalar, 0xe000, 80);
+  check(fast.try_scan_loop_batch(14) == 11, "directory scan preserves the remainder of a limited grant");
+  for (unsigned i = 0; i < 11; ++i) one(scalar);
+  check(equivalent(fast, scalar), "directory scan matches scalar state at a taken branch");
+  check(fast.try_scan_loop_batch(100) == 41, "directory scan stops at a valid key after a rejected match");
+  for (unsigned i = 0; i < 41; ++i) one(scalar);
+  check(equivalent(fast, scalar) && fast.directory_entry_scan_steps() == 52 &&
+        fast.scan_loop_iterations() == 4 &&
+        fast.regs[Cpu::ECX] == 0xe000 + 4 * 50 && fast.eip == scan_loop + scan.size(),
+        "directory scan preserves the accepted entry, flags, accumulator and instruction count");
+
+  setup(fast, 0xe000, 6);
+  setup(scalar, 0xe000, 6);
+  constexpr unsigned vector = 0x47, handler = 0x12000;
+  for (auto* cpu : {&fast, &scalar}) {
+    cpu->set_flag(Cpu::IF, true);
+    cpu->idtr = {0xfff, 0x15000};
+    cpu->write64(cpu->idtr.base + vector * 16, (handler & 0xffffU) |
+        (std::uint64_t{0x18} << 16) | (std::uint64_t{0x8e} << 40) |
+        (std::uint64_t{handler >> 16} << 48));
+    cpu->write64(cpu->idtr.base + vector * 16 + 8, 0);
+    cpu->write16(handler, 0xcf48); // IRETQ
+    cpu->regs[Cpu::ESP] = 0x190000;
+  }
+  check(fast.try_scan_loop_batch(14) == 11, "Directory batch leaves 3 steps until IRQ");
+  for (unsigned i = 0; i < 3; ++i) one(fast);
+  for (unsigned i = 0; i < 14; ++i) one(scalar);
+  const auto resume = scalar.eip;
+  check(equivalent(fast, scalar) && resume != scan_loop, "Deadline reaches the same mid-record RIP");
+  for (auto* cpu : {&fast, &scalar}) {
+    check(cpu->raise_external_irq(vector) && cpu->eip == handler &&
+          cpu->read64(cpu->regs[Cpu::ESP]) == resume, "IRQ frame saves the exact interrupted instruction");
+    one(*cpu);
+  }
+  check(equivalent(fast, scalar) && fast.eip == resume && fast.flag(Cpu::IF),
+        "Directory scan resumes exactly after an external interrupt");
+
+  setup(fast, 0xe000, 4);
+  setup(scalar, 0xe000, 4);
+  check(fast.try_scan_loop_batch(100) == 41, "directory scan consumes the last record");
+  for (unsigned i = 0; i < 41; ++i) one(scalar);
+  check(equivalent(fast, scalar) && !fast.regs[Cpu::ECX] && fast.eip == scan_loop + scan.size(),
+        "directory scan preserves the original exhaustion state");
+
+  setup(fast, 0xef70, 10);
+  setup(scalar, 0xef70, 10);
+  check(fast.try_scan_loop_batch(100) == 11 && fast.try_scan_loop_batch(100) == 0,
+        "directory scan stops before a record crossing a page");
+  for (unsigned i = 0; i < 11; ++i) one(scalar);
+  check(equivalent(fast, scalar), "directory scan leaves a page boundary for the scalar decoder");
+
+#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
+  setup(fast, 0xe000, 6, true);
+  setup(scalar, 0xe000, 6, true);
+  check(fast.memory.resident_read_view(0xe000, 250).xor_base != nullptr,
+        "Directory test must exercise dense seeded coefficients");
+  check(fast.try_scan_loop_batch(14) == 11, "Directory advances a single record within the IRQ grant");
+  for (unsigned i = 0; i < 11; ++i) one(scalar);
+  check(equivalent(fast, scalar), "Seeded scan is exact at the end of the IRQ grant");
+  // Replace the page after the grant. The new compact representation contains
+  // no match and invalidates the old coefficient pointer.
+  for (auto* cpu : {&fast, &scalar}) cpu->memory.fill(0xe000, 0, 4096);
+  check(fast.try_scan_loop_batch(40) == 32, "Directory scan sees the replacement before the next grant");
+  for (unsigned i = 0; i < 32; ++i) one(scalar);
+  check(equivalent(fast, scalar) && !fast.regs[Cpu::ECX], "Page replacement preserves architectural results");
+
+  setup(fast, 0xe000, 6, true);
+  setup(scalar, 0xe000, 6, true);
+  std::array<std::uint8_t, 4096> media;
+  fast.memory.read_block(0xe000, media.data(), media.size());
+  for (auto* cpu : {&fast, &scalar}) {
+    check(cpu->memory.attach_readonly_media(media.size(), [&](auto offset, auto* dest, auto count) {
+      if (offset > media.size() || count > media.size() - offset) return false;
+      std::memcpy(dest, media.data() + offset, count);
+      return true;
+    }), "Attach a read-only directory data page");
+    check(cpu->memory.reference_media_transfer(0xe000, 0, media.data(), media.size()) == 1,
+          "Directory page represented by the read-only medium");
+  }
+  check(!fast.memory.resident_read_view(0xe000, 32).bytes && fast.try_scan_loop_batch(14) == 11,
+        "Nonresident media reference is read via the guarded fallback");
+  for (unsigned i = 0; i < 11; ++i) one(scalar);
+  for (auto* cpu : {&fast, &scalar}) {
+    cpu->write8(0xe000 + 2 * 50 + 46, key[16]);
+    check(!cpu->memory.media_reference_pages(), "Guest store materializes the original page");
+  }
+  check(media[2 * 50 + 46] == 0x55 && fast.try_scan_loop_batch(40) == 11,
+        "Updated COW key is accepted and the source medium retains its original bytes");
+  for (unsigned i = 0; i < 11; ++i) one(scalar);
+  check(equivalent(fast, scalar) && fast.regs[Cpu::ECX] == 0xe000 + 2 * 50 &&
+        fast.eip == scan_loop + scan.size(), "Materialized directory data agrees with scalar");
+
+  setup(fast, 0xe000, 6, true);
+  check(fast.try_scan_loop_batch(14) == 11, "Warm the resident opcode page before deduplication");
+  fast.memory.read_block(scan_loop, media.data(), media.size());
+  bool available = true;
+  check(fast.memory.attach_readonly_media(media.size(), [&](auto offset, auto* dest, auto count) {
+    if (!available || offset > media.size() || count > media.size() - offset) return false;
+    std::memcpy(dest, media.data() + offset, count);
+    return true;
+  }), "Attach media-backed directory instructions");
+  check(fast.memory.reference_media_transfer(scan_loop, 0, media.data(), media.size()) == 1,
+        "Replace resident instructions by a verified reference to the original bytes");
+  available = false;
+  const auto before_media = fast.instructions;
+  check(!fast.try_scan_loop_batch(64) && fast.instructions == before_media,
+        "Warmed proof cannot hide an unreadable executable media page");
+#endif
+  setup(fast, 0xe000, 6);
+  check(fast.try_scan_loop_batch(14) == 11, "Warm the directory opcode signature");
+  const auto before_remap = fast.instructions;
+  // Keep the same virtual backedge and data mapping; replace the page table
+  // with 4 KiB entries and map the instruction page to unrelated code.
+  for (unsigned i = 0; i < 512; ++i) fast.write64(0x4000 + 8 * i, (std::uint64_t(i) << 12) | 0x63);
+  fast.write64(0x4000 + (scan_loop >> 12) * 8, 0x1b063);
+  fast.write64(0x3000, 0x4063);
+  check(!fast.try_scan_loop_batch(40) && fast.instructions == before_remap,
+        "Same virtual code address with unrelated physical bytes rejects the warmed directory signature");
+
+  setup(fast, 0xe000, 6);
+  check(fast.try_scan_loop_batch(14) == 11, "Warm before modifying code");
+  const auto before = fast.instructions;
+  fast.write8(scan_loop + 1, 0x90);
+  check(fast.try_scan_loop_batch(100) == 0 && fast.instructions == before,
+        "directory scan rejects changed executable bytes");
+
+  setup(fast, 0xe000, 6);
+  check(fast.try_scan_loop_batch(14) == 11, "Warm the directory proof before removing execute permission");
+  fast.efer |= 1U << 11; // EFER.NXE
+  fast.write64(0x3000, fast.read64(0x3000) | (1ull << 63));
+  const auto before_nx = fast.instructions;
+  check(!fast.try_scan_loop_batch(64) && fast.instructions == before_nx,
+        "Warmed directory proof still translates execute permissions");
+  fast.idtr = {0, 0};
+  expect_fault(fast, FaultCode::PageFault, "Scalar fetch reports the execute fault");
+  check(fast.cr2 == scan_loop && fast.fault->error_code == 17, "Precise x86 NX fault after invalidation");
+
+  setup(fast, 0xe000, 6);
+  constexpr std::uint64_t key_boundary = 0x20000;
+  fast.regs[Cpu::EDX] = key_boundary - 8;
+  fast.write64(key_boundary - 8, 0); // Unmatched first word, second word belongs to a device.
+  fast.mmio_claim_hook = [](auto address) { return address == key_boundary; };
+  fast.mmio_range_claim_hook = [](auto address, auto n) {
+    return address <= key_boundary && key_boundary - address < n;
+  };
+  unsigned device_reads = 0;
+  fast.mmio_read_hook = [&](auto addr) -> std::optional<std::uint8_t> {
+    if (addr != key_boundary) return std::nullopt;
+    ++device_reads;
+    return 0x55;
+  };
+  const auto first_steps = fast.instructions;
+  check(!fast.try_scan_loop_batch(100) && fast.instructions == first_steps && !device_reads,
+        "Incomplete key falls back before reading any bytes in the next page");
+  for (unsigned i = 0; i < 8; ++i) one(fast);
+  check(fast.eip == scan_loop && !device_reads, "Scalar first-word mismatch avoids device access");
+  fast.write64(key_boundary - 8, fast.read64(0xe000 + 2 * 50 + 30));
+  check(!fast.try_scan_loop_batch(100), "Cross-page key remains under scalar control");
+  for (unsigned i = 0; i < 5; ++i) one(fast);
+  check(device_reads == 1, "Scalar second comparison reads its device byte exactly once");
+
+}
+
+constexpr std::array<std::uint8_t, 17> protected_scan_program{
+    0x8d,0x70,0x01,0x42,0x8b,0xc6,0x89,0x81,0xc8,0x2e,0,0,0x80,0x3a,0xe8,0x75,0xef};
+
+void start_protected_scan(Cpu& cpu, std::uint32_t source, std::uint32_t output,
+                          std::uint32_t data_base = 0) {
+  constexpr auto table = 0x3000U, stub = 0x7000U;
+  constexpr std::array<std::uint8_t, 6> load_data{0x66,0xb8,0x10,0,0x8e,0xd8};
+  cpu.reset(0, stub);
+  cpu.memory.reset_zero();
+  cpu.a20_enabled = true;
+  cpu.gdtr = {0x17, table};
+  cpu.write64(table + 8, 0x00cf9a000000ffffULL);
+  cpu.write64(table + 16, 0x00cf92000000ffffULL |
+      (std::uint64_t(data_base & 0xffffffU) << 16) | (std::uint64_t(data_base & 0xff000000U) << 32));
+  cpu.cr0 |= 1;
+  program(cpu, {0x66,0xea,0,0x80,0,0,0x08,0}, stub);
+  cpu.memory.write_block(0x8000, load_data.data(), load_data.size());
+  one(cpu);
+  one(cpu);
+  one(cpu);
+  check(std::string_view(cpu.mode_name()) == "protected32", "scanner fixture must enter protected32");
+  cpu.enable_page_translation_cache();
+  cpu.eip = scan_loop;
+  cpu.memory.write_block(scan_loop, protected_scan_program.data(), protected_scan_program.size());
+  cpu.write8(scan_loop + protected_scan_program.size(), 0xf4);
+  cpu.regs[Cpu::EAX] = 0xff000000ffffff5eULL;
+  cpu.regs[Cpu::EDX] = source - 1;
+  cpu.regs[Cpu::ECX] = 0xab00000000000000ULL | (output - 0x2ec8U);
+  cpu.eflags = 2 | Cpu::DF;
+}
+
+void scan_protected32() {
+  constexpr auto source = 0xcf80U, sentinel = source + 0x117eU;
+  constexpr auto output = 0x100d8U, data_base = 0x3017U;
+  const auto setup = [&](Cpu& cpu) {
+    start_protected_scan(cpu, source, output, data_base);
+    cpu.memory.fill(source + data_base, 0x42, sentinel - source);
+    cpu.write8(sentinel + data_base, 0xe8);
+    for (unsigned i = 0; i < 6; ++i) one(cpu);
+  };
+  const auto same_state = [](const Cpu& fast, const Cpu& scalar, std::uint32_t store) {
+    return fast.regs == scalar.regs && fast.eflags == scalar.eflags && fast.eip == scalar.eip &&
+        fast.instructions == scalar.instructions && fast.read32(store) == scalar.read32(store);
+  };
+  Cpu fast(2U << 20), scalar(2U << 20);
+  setup(fast);
+  setup(scalar);
+  const auto partial = fast.try_scan_loop_batch(103);
+  for (unsigned i = 0; i < partial; ++i) one(scalar);
+  check(partial == 102 && same_state(fast, scalar, output + data_base),
+        "protected32 scanner changed a partial batch or exceeded its grant");
+  const auto remaining = (sentinel - source - partial / 6) * 6;
+  check(fast.try_scan_loop_batch(remaining + 24) == remaining && fast.flag(Cpu::ZF),
+        "protected32 scanner did not stop at the first match across pages");
+  run(fast, 1);
+  run(scalar, remaining + 1);
+  check(same_state(fast, scalar, output + data_base) && fast.regs[Cpu::EDX] == sentinel &&
+        fast.regs[Cpu::EAX] == fast.regs[Cpu::ESI],
+        "protected32 scanner changed final flags, registers, EIP, memory or retirement count");
+
+  setup(fast);
+  const auto before = fast.instructions;
+  fast.a20_enabled = false;
+  check(fast.try_scan_loop_batch(96) == 0 && fast.instructions == before,
+        "protected32 scanner admitted the A20 alias mode");
+  fast.a20_enabled = true;
+  fast.write8(scan_loop + 14, 0x42);
+  check(fast.try_scan_loop_batch(96) == 0 && fast.instructions == before,
+        "protected32 scanner used bytes replaced after the backedge");
+
+  start_protected_scan(fast, output - 2, output);
+  for (unsigned i = 0; i < 6; ++i) one(fast);
+  check(fast.try_scan_loop_batch(96) == 0 && fast.eip == scan_loop,
+        "protected32 scanner coalesced a store that changes later comparisons");
+
+  constexpr std::uint32_t wrap_base = 0xffff0000U, wrap_source = 0xfffcU, wrap_output = 0x11010U;
+  Cpu wrapping(1ULL << 32, 1U << 20), wrapping_scalar(1ULL << 32, 1U << 20);
+  for (auto* cpu : {&wrapping, &wrapping_scalar}) {
+    start_protected_scan(*cpu, wrap_source, wrap_output, wrap_base);
+    cpu->write8(0, 0xe8);
+    for (unsigned i = 0; i < 6; ++i) one(*cpu);
+  }
+  check(wrapping.try_scan_loop_batch(96) == 18 && wrapping.regs[Cpu::EDX] == 0xffffU,
+        "protected32 scanner crossed a physical wrap instead of honoring the segment base");
+  check(wrapping.try_scan_loop_batch(96) == 6 && wrapping.regs[Cpu::EDX] == 0x10000U &&
+        wrapping.flag(Cpu::ZF), "protected32 scanner did not revalidate the wrapped address");
+  run(wrapping, 1);
+  run(wrapping_scalar, 25);
+  check(same_state(wrapping, wrapping_scalar, wrap_base + wrap_output),
+        "protected32 scanner changed execution around the 4-GiB wrap");
+
+  cosmic_pc::PcMachine machine(2U << 20);
+  machine.boot_demo();
+  machine.enable_boot_acceleration();
+  setup(machine.cpu);
+  machine.run((sentinel - source) * 6 + 1);
+  check(machine.cpu.halted && machine.boot_acceleration().scan_loop_steps == (sentinel - source) * 6,
+        "the boot dispatcher did not record the protected32 scanner's real retired steps");
+}
+
+void measure_scan() {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto large = 0x4000000U, length = 1'500'000U;
+  Cpu cpu(68U << 20);
+  boot(cpu);
+  cpu.enable_page_translation_cache();
+  cpu.write64(0x3000 + (large >> 21) * 8, large | 0xa3);
+  cpu.memory.write_block(scan_loop, scan_program.data(), scan_program.size());
+  cpu.write8(large + length - 1, 0xe8);
+  std::array<double, 201> times{};
+  for (auto& time : times) {
+    start_scan(cpu, large);
+    const auto before = cpu.instructions;
+    const auto start = Clock::now();
+    for (unsigned i = 0; i < 6 * length && cpu.eip != scan_loop + scan_program.size(); ++i)
+      if (!cpu.try_scan_loop_batch(6 * length)) one(cpu);
+    time = std::chrono::duration<double>(Clock::now() - start).count();
+    const auto result = std::uint32_t(0xffffff5eU + length);
+    check(cpu.eip == scan_loop + scan_program.size() &&
+          cpu.instructions - before == 6 * length && cpu.regs[Cpu::EDX] == large + length - 1 &&
+          cpu.regs[Cpu::EAX] == result && cpu.regs[Cpu::R8] == result && cpu.read32(scan_output) == result &&
+          cpu.eflags == (2 | Cpu::DF | Cpu::PF | Cpu::ZF), "isolated scan state or flags");
+  }
+  std::sort(times.begin(), times.end());
+  const auto median = times[times.size() / 2];
+  std::cout << "SCAN_ISOLATED steps=" << 6 * length << " trials=" << times.size()
+            << " median_ns=" << median * 1e9 << " equivalent_steps_per_s=" << 6 * length / median << '\n';
+
+  cosmic_pc::PcMachine pc(68U << 20);
+  pc.boot_long_mode_demo();
+  pc.run(4000);
+  check(pc.cpu.is_long_mode() && pc.cpu.halted && !pc.cpu.fault, "mixed fixture failed to boot");
+  auto& guest = pc.cpu;
+  guest.enable_page_translation_cache();
+  guest.enable_ether_arm64_blocks();
+  pc.enable_boot_acceleration();
+  pc.enable_boot_hotspots();
+  pc.enable_boot_timing();
+  guest.write64(0x3000 + (large >> 21) * 8, large | 0xa3);
+  guest.memory.write_block(scan_loop, scan_program.data(), scan_program.size());
+  const std::array<std::uint8_t, 14> rest{
+      0xfc,                         // CLD
+      0xf3,0xa5,                    // REP MOVSD
+      0x48,0x8b,0x06,               // MOV RAX,[RSI]
+      0x48,0x03,0x46,0x08,          // ADD RAX,[RSI+8]
+      0x48,0x89,0x07,               // MOV [RDI],RAX
+      0xf4};                        // HLT
+  guest.memory.write_block(scan_loop + scan_program.size(), rest.data(), rest.size());
+  std::array<std::uint8_t, 4096> data;
+  for (unsigned i = 0; i < data.size(); ++i) data[i] = std::uint8_t((i * 1123U + i / 17U) % 229U);
+  for (unsigned page = 0; page < 64; ++page)
+    guest.memory.write_block(large + page * data.size(), data.data(), data.size());
+  constexpr std::array<unsigned, 8> lengths{97,211,1537,6271,103,4099,23911,313};
+  for (unsigned i = 0; i < lengths.size(); ++i)
+    guest.write8(large + i * 32768 + lengths[i] - 1, 0xe8);
+  guest.memory.write_block(0x18000, data.data(), data.size());
+  guest.write64(0x19000, 0x634a9cb7);
+  guest.write64(0x19008, 0xa3e94b62);
+  const auto before = guest.instructions;
+  const auto started = Clock::now();
+  for (unsigned round = 0; round < 2048; ++round) {
+    const auto i = round % lengths.size();
+    const auto input = large + i * 32768;
+    start_scan(guest, input);
+    guest.regs[Cpu::ECX] = 1024;
+    guest.regs[Cpu::ESI] = 0x18000;
+    guest.regs[Cpu::EDI] = 0x1a000;
+    const auto initial = guest.instructions;
+    const auto expected = 6 * lengths[i] + 1024 + 5;
+    for (unsigned slices = 0; slices <= expected / 50000 && !guest.halted && !guest.fault; ++slices)
+      pc.run(50000);
+    check(guest.halted && !guest.fault && guest.instructions - initial == expected &&
+          guest.regs[Cpu::EDX] == input + lengths[i] - 1 && guest.regs[Cpu::ECX] == 0 &&
+          guest.read32(scan_output) == std::uint32_t(0xffffff5eU + lengths[i]) &&
+          guest.read64(0x1b000) == 0x10733e819ULL, "mixed scan, copy and arithmetic state");
+  }
+  const auto elapsed = std::chrono::duration<double>(Clock::now() - started).count();
+  std::array<std::uint8_t, 4096> copy{};
+  guest.memory.read_block(0x1a000, copy.data(), copy.size());
+  check(copy == data, "mixed workload changed REP MOVSD bytes");
+  std::cout << "SCAN_MIXED steps=" << guest.instructions - before << " wall_ms=" << elapsed * 1000
+            << " equivalent_steps_per_s=" << (guest.instructions - before) / elapsed
+            << " scan_steps=" << pc.boot_acceleration().scan_loop_steps
+            << " rep_elements=" << pc.boot_acceleration().rep_elements
+            << " native_steps=" << guest.ether_arm64_stats().steps << '\n';
 }
 
 void cached_page_translations() {
@@ -530,6 +1148,74 @@ void cached_page_translations() {
   cpu.write64(0x4050, 0x800000000000a003ULL);
   expect_fault(cpu, FaultCode::PageFault, "cached instruction fetch must respect NX");
   check(cpu.fault->error_code == 17 && cpu.cr2 == 0xa000, "cached NX fault context");
+}
+
+void retained_instruction_mapping() {
+  Cpu cpu;
+  boot(cpu);
+  cpu.idtr = {0, 0};
+  cpu.enable_page_translation_cache();
+  // An alternate CR3 remaps the same x86 instruction address.
+  cpu.write64(0x10000, 0x11023);
+  cpu.write64(0x11000, 0x12023);
+  cpu.write64(0x12000, 0x13023);
+  cpu.write64(0x13050, 0xe023);
+  program(cpu, {0xb8,4,0,0,0,0xeb,0xf9}, 0xf000);
+  program(cpu, {0xb8,3,0,0,0,0xeb,0xf9}, 0xe000);
+  program(cpu, {0xb8,1,0,0,0,0xeb,0xf9});
+  one(cpu);
+  const auto walks = cpu.page_walks;
+  const auto reuses = cpu.instruction_page_reuses;
+  for (unsigned i = 0; i < 64; ++i) one(cpu);
+  check(cpu.page_walks == walks && cpu.instruction_page_reuses - reuses == 64,
+        "successive scalar instructions should share the guarded fetch translation");
+  cpu.write8(0xa001, 2);
+  cpu.eip = 0xa000;
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == 2, "reused mapping must still fetch the current opcode bytes");
+
+  program(cpu, {0xc6,0x05,1,0,0,0,7, 0xb8,1,0,0,0}); // Change the next MOV's immediate.
+  one(cpu);
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == 7 && cpu.last_decoded_bytes()[1] == 7,
+        "an instruction must observe a write by its predecessor on the same code page");
+
+  cpu.cr3 = 0x10000;
+  cpu.step_trace_hook = [](const Cpu::StepTrace&) {};
+  cpu.eip = 0xa000;
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == 3, "the current CR3 must select the alternate mapping");
+  const auto epoch = cpu.memory.page_table_epoch();
+  cpu.write64(0x13050, 0xf023);
+  check(epoch && cpu.memory.page_table_epoch() == epoch,
+        "traced fetch should leave the alternate page table untracked");
+  cpu.step_trace_hook = {};
+  cpu.eip = 0xa000;
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == 4, "a previously untracked instruction mapping must be translated again");
+
+  unsigned reads = 0;
+  constexpr auto device_byte = 0xf001U;
+  cpu.mmio_claim_hook = [](std::uint64_t address) { return address == device_byte; };
+  cpu.mmio_range_claim_hook = [](std::uint64_t address, std::size_t count) {
+    return address <= device_byte && device_byte - address < count;
+  };
+  cpu.mmio_read_hook = [&](std::uint64_t address) -> std::optional<std::uint8_t> {
+    check(address == device_byte, "instruction fetch reached the wrong device byte");
+    ++reads;
+    return 5;
+  };
+  cpu.eip = 0xa000;
+  one(cpu);
+  check(cpu.regs[Cpu::EAX] == 5 && reads == 1,
+        "a change in device ownership must preserve exact fetch callbacks");
+
+  cpu.mmio_claim_hook = {};
+  cpu.efer |= 0x800;
+  cpu.write64(0x13050, 0x800000000000f023ULL);
+  cpu.eip = 0xa000;
+  expect_fault(cpu, FaultCode::PageFault, "the code mapping must respect an NX permission change");
+  check(cpu.cr2 == 0xa000 && cpu.fault->error_code == 17, "execute fault caught at the original RIP");
 }
 
 void colliding_page_translations() {
@@ -837,13 +1523,18 @@ void implicit_arithmetic64() {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
   try {
-    boot_and_register_tests(); multibyte_nops(); addressing_stack_and_alu_tests();
+    if (argc == 2 && std::string_view(argv[1]) == "--measure-scan") {
+      measure_scan();
+      return EXIT_SUCCESS;
+    }
+    boot_and_register_tests(); expanded_physical_ram(); one_gib_pages(); multibyte_nops(); addressing_stack_and_alu_tests();
     enter_leave_long_mode_tests(); enter_leave_paging_fault_tests();
     double_shift_long_mode_tests();
     signed_multiply_boundaries(); instruction_page_fetch(); paging_and_fault_tests();
-    cached_page_translations(); colliding_page_translations(); paged_rep_batch(); scanned_boot_loop();
+    cached_page_translations(); retained_instruction_mapping(); colliding_page_translations();
+    paged_rep_batch(); scanned_boot_loop(); scan_large_mapping(); scan_directory_records(); scan_protected32();
     conditional_moves(); implicit_arithmetic64();
     std::cout << "PASS x86 long-mode: " << checks << " assertions; real guest transition, high64 arithmetic, paging and explicit faults\n";
     return EXIT_SUCCESS;

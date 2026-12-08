@@ -43,6 +43,6 @@ inline unsigned Cpu::try_shift_loop_batch(unsigned step_budget) {
   ip_written_ = remaining != iterations;
   if (!ip_written_) eip = cursor_ & code_mask();
   const unsigned steps = 3 * iterations;
-  instructions += steps;
+  retire_guest_work(steps);
   return steps;
 }

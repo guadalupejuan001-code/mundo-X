@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mundo_x/infinite_address.hpp"
+#include "mundo_x/infinite_joint_register.hpp"
 #include "mundo_x/pauli_observer.hpp"
 #include "mundo_x/ether_core.hpp"
 
@@ -121,6 +122,15 @@ class InfiniteCore {
   }
   void h_all() { apply_global_rule(EtherCore::Rule::HAll); }
   void cz_neighbors() { apply_global_rule(EtherCore::Rule::CZNeighbors); }
+
+  // Explicit alternative representation, not a second tableau. A joint
+  // register is independent of this generic Clifford register; callers must
+  // choose a dedicated joint session instead of mixing the two states.
+  using JointRegister = joint_detail::JointRegister;
+  static JointRegister make_joint_register(const Limits& limits) {
+    return JointRegister(limits.max_active_qubits, limits.max_component_qubits,
+                         limits.max_state_bytes);
+  }
 
   Stats stats() const {
     Stats out;

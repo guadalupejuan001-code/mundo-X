@@ -26,6 +26,179 @@ constexpr std::uint64_t work_address=0xa000;
 constexpr unsigned iterations=1024;
 constexpr std::uint64_t seed=0x0123456789abcdefULL;
 
+void test_ram_bus_transfers() {
+  using cosmic_pc::MemoryFabric;
+  constexpr auto beat = MemoryFabric::kRamBusBytes;
+  constexpr auto page = MemoryFabric::kPageSize;
+  static_assert((beat == 8 || beat == 16 || beat == 32) && MemoryFabric::kRamBusBits == beat * 8);
+  constexpr auto burst = 2 * beat + 7;
+  constexpr std::uint8_t sentinel = 0xa5;
+
+  const auto exercise = [=](MemoryFabric& ram) {
+    const auto pins = ram.pin_writes();
+    ram.prepare_write(0, 2 * page);
+    const std::array<std::pair<std::uint64_t, std::size_t>, 5> ranges{{
+        {beat, beat}, {2 * beat + 3, beat}, {3 * beat + 5, burst},
+        {page - 16, beat}, {page + 1, 3},
+    }};
+    std::array<std::uint8_t, burst + 1> source;
+    for (std::size_t i = 0; i < source.size(); ++i) source[i] = std::uint8_t(i * 13 + 17);
+
+    for (const auto& [address, count] : ranges) {
+      ram.fill(address - 1, sentinel, count + 2);
+      std::array<std::uint8_t, burst> previous{};
+      ram.write_ram_block_with_previous(address, source.data() + 1, previous.data(), count);
+      need(std::all_of(previous.data(), previous.data() + count,
+                       [sentinel](auto value) { return value == sentinel; }),
+           "RAM bus lost undo bytes");
+
+      std::array<std::uint8_t, burst + 2> actual;
+      actual.fill(sentinel);
+      ram.read_block(address, actual.data() + 1, count);
+      need(std::equal(source.data() + 1, source.data() + 1 + count, actual.data() + 1),
+           "RAM bus changed transferred bytes");
+      need(ram.read_byte(address - 1) == sentinel && ram.read_byte(address + count) == sentinel &&
+           actual.front() == sentinel && actual[count + 1] == sentinel,
+           "RAM bus touched bytes outside a transfer");
+      const auto view = ram.resident_read_view(address, count);
+      if (count <= page - address % page) {
+        need(view.bytes && bool(view.xor_base) == ram.field_writes(), "invalid packed RAM view");
+        for (std::size_t i = 0; i < count; ++i) {
+          const auto byte = view.bytes[i] ^ (view.xor_base ? view.xor_base[i] : 0);
+          need(byte == actual[i + 1], "resident view differs from the general read");
+        }
+      } else {
+        need(!view.bytes, "resident view crosses guest pages");
+      }
+    }
+    need(!ram.resident_read_view(0, 0).bytes && !ram.resident_read_view(ram.size(), 1).bytes,
+         "resident view accepted an empty or out-of-range read");
+    ram.attach_window(page + 4, 1, [](std::uint64_t) { return 0x63; },
+                      [](std::uint64_t, std::uint8_t) {});
+    need(!ram.resident_read_view(page, page).bytes && ram.read_byte(page + 4) == 0x63,
+         "a window inside an otherwise resident page was exposed to a raw reader");
+  };
+
+  MemoryFabric ram(2 * page);
+  if constexpr (MemoryFabric::kUsesStateRam) ram.configure_qram_packed();
+  exercise(ram);
+  if constexpr (MemoryFabric::kUsesStateRam) {
+    MemoryFabric field(2 * page);
+    field.configure_seeded_field(seed, 2 * page, true);
+    exercise(field);
+  }
+}
+
+void test_exclusive_spill_cache_reads() {
+  using cosmic_pc::MemoryFabric;
+  using cosmic_pc::SparseRam;
+  constexpr auto page_bytes = MemoryFabric::kPageSize;
+  constexpr unsigned pages = 8;
+  using Page = std::array<std::uint8_t, page_bytes>;
+  struct Backing : SparseRam::PageBacking {
+    std::array<Page, pages> data{};
+    void read(std::uint64_t page, std::uint8_t* bytes) override {
+      std::copy(data.at(page).begin(), data.at(page).end(), bytes);
+    }
+    void write(std::uint64_t page, const std::uint8_t* bytes) override {
+      std::copy_n(bytes, page_bytes, data.at(page).begin());
+    }
+    void reset() noexcept override { data = {}; }
+  };
+  MemoryFabric ram(pages * page_bytes, 2 * page_bytes);
+  ram.attach_page_backing(std::make_unique<Backing>());
+  for (unsigned page = 0; page < pages; ++page) {
+    Page data;
+    for (unsigned i = 0; i < page_bytes; ++i) data[i] = std::uint8_t(i + page);
+    ram.write_block(page * page_bytes, data.data(), data.size());
+  }
+  need(ram.metrics().spilled_pages > 0 && !ram.resident_ram_span(0, page_bytes),
+       "backing fixture must spill the first guest page");
+
+  // Both paths must read and count the same bytes, including a page boundary.
+  constexpr auto start = page_bytes - 4;
+  std::array<std::uint8_t, 8> expected{}, actual{}, shared{};
+  ram.read_block(start, expected.data(), expected.size());
+  const auto before = ram.metrics();
+  need(ram.read_byte(start) == expected[0] && ram.read_byte(page_bytes) == expected[4],
+       "synchronized scalar read changed the backed bytes");
+  {
+    const MemoryFabric::ExclusiveRamReads exclusive(ram);
+    ram.read_block(start, actual.data(), actual.size());
+    need(ram.read_byte(start) == expected[0] && ram.read_byte(page_bytes) == expected[4],
+         "exclusive scalar read changed the backed bytes");
+  }
+  ram.read_parallel_ram_block(start, shared.data(), shared.size());
+  const auto after = ram.metrics();
+  need(expected == actual && actual == shared && expected[0] == 252 && expected[4] == 1,
+       "exclusive spill cache changed guest bytes");
+  need(after.backing_reads == before.backing_reads &&
+       after.backing_cache_hits == before.backing_cache_hits + 8,
+       "scalar and block spill reads must hit the same decoded pages");
+
+  ram.fill(0, 7, page_bytes);
+  constexpr auto window = (pages - 1) * page_bytes;
+  ram.attach_window(window, 1, [](std::uint64_t) { return 0x5a; }, [](std::uint64_t, std::uint8_t) {});
+  const MemoryFabric::ExclusiveRamReads exclusive(ram);
+  ram.read_block(start, actual.data(), actual.size());
+  need(actual[0] == 7 && actual[4] == 1, "a write left stale bytes in the spill cache");
+  need(ram.read_byte(start) == 7 && ram.read_byte(page_bytes) == 1,
+       "exclusive scalar read exposed stale or changed bytes after a write");
+  need(ram.read_byte(window) == 0x5a, "exclusive scalar read bypassed the device window");
+  rejected([&] { (void)ram.read_byte(ram.size()); }, "exclusive scalar read accepted an invalid address");
+}
+
+void test_code_page_versions() {
+  using cosmic_pc::MemoryFabric;
+  constexpr auto page = MemoryFabric::kPageSize;
+  MemoryFabric ram(512 * page);
+  need(ram.watch_code_page(0) == 0, "unrequested code watch was enabled");
+  ram.enable_code_page_versions(true);
+  const auto first = ram.watch_code_page(0);
+  const auto second = ram.watch_code_page(page);
+  need(first && second && first != second, "code pages lack distinct tokens");
+  ram.write_byte(2 * page, 1);
+  need(ram.code_page_version(0) == first && ram.code_page_version(page) == second,
+       "unrelated write invalidated code");
+  const std::uint8_t bytes[]{1,2};
+  ram.write_block(page - 1, bytes, sizeof(bytes));
+  need(!ram.code_page_version(0) && !ram.code_page_version(page),
+       "cross-page write left a valid code token");
+  const auto restored = ram.watch_code_page(0);
+  need(restored && restored != first && ram.restore_byte(page - 1, 0) &&
+       !ram.code_page_version(0), "rollback did not invalidate code");
+  ram.watch_code_page(page);
+  need(ram.try_fill_repeating_page(page, 0x0101010101010101ULL) &&
+       !ram.code_page_version(page), "compact fill left a stale token");
+  ram.watch_code_page(2 * page);
+  need(ram.try_copy_compact_page(page, 2 * page) && !ram.code_page_version(2 * page),
+       "compact copy left a stale token");
+  ram.prepare_write(3 * page, 2 * page);
+  ram.watch_code_page(4 * page);
+  need(ram.try_copy_resident_block(3 * page, 4 * page, 8) && !ram.code_page_version(4 * page),
+       "resident copy left a stale token");
+
+  const auto original = ram.watch_code_page(0);
+  for (std::uint64_t at = page; at < ram.size() && ram.code_page_version(0); at += page)
+    ram.watch_code_page(at);
+  need(!ram.code_page_version(0) && ram.watch_code_page(0) != original,
+       "a colliding code page reused an old token");
+  ram.watch_code_page(page);
+  ram.fill(0, 0, 257 * page);
+  need(!ram.code_page_version(0) && !ram.code_page_version(page),
+       "bulk zero left tracked code versions valid");
+  const auto old = ram.watch_code_page(0);
+  ram.reset_zero();
+  need(!ram.code_page_version(0) && ram.watch_code_page(0) != old,
+       "RAM reset reused a valid code token");
+  MemoryFabric replacement(ram.size());
+  replacement.enable_code_page_versions(true);
+  const auto fresh = replacement.watch_code_page(0);
+  need(fresh && fresh != ram.code_page_version(0), "replacement RAM reused a token");
+  ram = std::move(replacement);
+  need(ram.code_page_version(0) == fresh, "code tokens moved separately from their RAM");
+}
+
 void prepare_x64(PcMachine& pc){
   pc.boot_long_mode_demo();
   pc.run(4000);
@@ -121,6 +294,8 @@ void test_failed_operand(){
 
 int main(){
   try{
+    test_ram_bus_transfers();
+    test_exclusive_spill_cache_reads();
     constexpr std::size_t MiB=1024*1024;
     PcMachine pc(std::size_t(2048)*MiB,std::size_t(1024)*MiB);
     pc.cpu.a20_enabled=true;
@@ -186,6 +361,7 @@ int main(){
 
     compare_ether_workloads();
     test_failed_operand();
+    test_code_page_versions();
 
     std::cout<<"{\"suite\":\"pc_memory_fabric\",\"checks\":"<<checks
              <<",\"ether_window_bytes\":"<<PcMachine::kEtherMemoryBytes

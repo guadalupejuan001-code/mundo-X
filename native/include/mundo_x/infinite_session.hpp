@@ -20,6 +20,36 @@ class InfiniteSession {
   using Term = InfiniteCore::Term;
   using Stats = InfiniteCore::Stats;
   using Observable = InfiniteObservable;
+  // Dedicated session representation for joint arithmetic. Same ownership
+  // discipline as InfiniteSession, without allocating the generic core.
+  class Joint {
+   public:
+    explicit Joint(const Limits& limits):register_(InfiniteCore::make_joint_register(limits)) {}
+    Joint(const Joint&)=delete;
+    Joint& operator=(const Joint&)=delete;
+    template<class Reduce>
+    std::uint64_t apply_basis_stream(const std::uint8_t* data, std::size_t bytes,
+                                    std::uint64_t initial, Reduce&& reduce) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return register_.apply_basis_stream(data, bytes, initial, std::forward<Reduce>(reduce));
+    }
+    template<class Execute>
+    std::uint64_t apply_basis_stream(const std::uint8_t* data,std::size_t bytes,
+                                    std::uint64_t initial,unsigned lanes,Execute&& execute) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      return register_.apply_basis_stream(data,bytes,initial,lanes,std::forward<Execute>(execute));
+    }
+    InfiniteCore::JointRegister::Ket basis_snapshot() const {
+      std::lock_guard<std::mutex> lock(mutex_);return register_.basis();
+    }
+    std::size_t state_bytes() const {
+      std::lock_guard<std::mutex> lock(mutex_);return register_.state_bytes();
+    }
+   private:
+    mutable std::mutex mutex_;
+    InfiniteCore::JointRegister register_;
+  };
+
   struct Observation {
     std::vector<double> values;
     Stats stats;

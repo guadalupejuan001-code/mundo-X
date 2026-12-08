@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 using cosmic_pc::Cpu;
@@ -28,6 +29,38 @@ std::string vendor(Cpu& cpu) {
     for(const auto value:{cpu.regs[Cpu::EBX],cpu.regs[Cpu::EDX],cpu.regs[Cpu::ECX]})
         for(unsigned i=0;i<4;++i)result+=char((value>>(8*i))&255U);
     return result;
+}
+
+void check_cpuid_observer() {
+    Cpu cpu;
+    cpu.use_windows_x64_profile();
+    cpu.configure_topology({8,2},4);
+    std::vector<Cpu::CpuidTrace> events;
+    cpu.cpuid_trace_hook = [&](const auto& event) { events.push_back(event); };
+    start(cpu,1,0x12345678);
+    constexpr std::uint32_t initial_windows_features = (1U << 0) | (1U << 9) | (1U << 13);
+    need(events.size() == 1 && events[0].leaf == 1 && events[0].subleaf == 0x12345678 &&
+         (events[0].ecx & initial_windows_features) == initial_windows_features &&
+         events[0].eax == cpu.regs[Cpu::EAX] && events[0].ebx == cpu.regs[Cpu::EBX] &&
+         events[0].ecx == cpu.regs[Cpu::ECX] && events[0].edx == cpu.regs[Cpu::EDX],
+         "CPUID hook preserves the raw request and exact results returned to the guest");
+    start(cpu,7,0);
+    const auto& features = events.at(1);
+    need(features.leaf == 7 && features.subleaf == 0 && features.ebx == 0x20080100 &&
+         features.ebx == cpu.regs[Cpu::EBX] && features.apic_id == 4 && features.cpl == 0 &&
+         features.rip == 0x1000 && features.cs == 0 && features.sequence == 1,
+         "CPUID trace identifies the issuing CPU after reset and reports its genuine result");
+    start(cpu,7,1);
+    need(events.size() == 3 && events[2].subleaf == 1 && events[2].ebx == 0,
+         "different input subleaf gets its own result");
+    cpu.cpuid_trace_hook = [](const auto&) { throw std::runtime_error("host observer failure"); };
+    start(cpu,7);
+    need(cpu.regs[Cpu::EBX] == 0x20080100,"observer exception cannot change CPUID results");
+    cpu.cpuid_trace_hook = {};
+    start(cpu,7);
+    need(events.size() == 3 && cpu.regs[Cpu::EBX] == 0x20080100,
+         "untraced guest reports the same features");
+    std::cout << "CPUID_OBSERVER_PASS leaf1=0x2201 leaf7_0=0x20080100 apic_id=4\n";
 }
 
 void emit(Cpu& cpu, std::uint64_t address, std::initializer_list<std::uint8_t> bytes) {
@@ -224,6 +257,7 @@ int main(){
         need(cpu.eflags==2,"RDTSC must preserve flags");
         timestamp_counter();
         timestamp_privilege_and_unknown();
+        check_cpuid_observer();
         std::cout<<"REVERSE_WINDOWS_IA32_TSC_PASS rdmsr=0f32 wrmsr=0f30 rdtsc=0f31 "
                      "protected32=1 cpl_guard=1 tsd=1 reset=1 unknown_msr=1\n";
         std::cout<<"WIN10_CPU_PROFILE_PASS checks="<<checks

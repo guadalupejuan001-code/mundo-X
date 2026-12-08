@@ -22,10 +22,10 @@ if (BUILD_TESTING)
         target_link_libraries(x86_ether_next_guest_test PRIVATE mundo_x_ether_next Threads::Threads)
         add_test(NAME ether_next_pc_guest COMMAND x86_ether_next_guest_test)
     endif()
-    foreach(name sparse_ram boot_hotspots x86_ether_rep_batch x86_ether_shift_loop x86_ram_backing
-            x86_bit_scan x86_invlpg
-            x86_cpu x86_cpu_profile x86_protected_real_transition x86_lock_rmw
-            x86_sse2_packed_oracle x86_c09r1_stage5_cvt_fxsr x86_sse_fp32 x86_sse_legacy_forms
+    foreach(name ether_state_ram ether_state_ram_ranges sparse_ram sparse_ram_pressure boot_hotspots x86_ether_rep_batch x86_ether_shift_loop x86_ether_counter_loop x86_ram_backing
+            x86_bit_scan x86_invlpg x86_adx x86_mulx_adx_chain x86_sha x86_bmi2 x86_aes x86_pclmul
+            x86_popcnt_movbe x86_cpu x86_cpu_profile x86_rdtscp x86_protected_real_transition x86_lock_rmw x86_legacy_pae
+            x86_sse2_packed_oracle x86_c09r1_stage5_cvt_fxsr x86_sse_fp32 x86_sse_legacy_forms x86_sse3_ssse3 x86_sse42
             x86_mmx x86_x87_state x86_x87_arithmetic_oracle x86_c09r1_fxstate x86_c09r1_stage3_x87_mf x86_cpl_c05
             x86_long_mode x86_long_null_ss x86_far_transfer64 x86_system64 x86_bus_c06 x86_alu64_oracle
             x86_enter_oracle boot_media pc_machine pc_bios_keyboard pc_8042 pc_iso pc_memory pc_memory_fabric
@@ -37,7 +37,11 @@ if (BUILD_TESTING)
         elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(${name}_test PRIVATE -Wall -Wextra -Wpedantic -frounding-math)
         endif()
-        if(name STREQUAL "pc_autonomous")
+        if(name STREQUAL "ether_state_ram_ranges" OR name STREQUAL "x86_mulx_adx_chain")
+            target_compile_definitions(${name}_test PRIVATE MUNDO_X_PC_STATE_RAM=1)
+        endif()
+        if(name STREQUAL "pc_autonomous" OR name STREQUAL "ether_state_ram" OR name STREQUAL "ether_state_ram_ranges"
+           OR name STREQUAL "sparse_ram" OR name STREQUAL "sparse_ram_pressure")
             target_link_libraries(${name}_test PRIVATE Threads::Threads)
         endif()
         add_test(NAME ${name} COMMAND ${name}_test)
@@ -52,5 +56,14 @@ if (BUILD_TESTING)
         target_compile_options(x86_ether_arm64_test PRIVATE -O2 -frounding-math)
     endif()
     add_test(NAME x86_ether_arm64 COMMAND x86_ether_arm64_test)
+    add_executable(x86_ether_seeded_reads_test native/tests/x86_ether_seeded_reads_test.cpp)
+    target_include_directories(x86_ether_seeded_reads_test PRIVATE ../native/include)
+    target_compile_definitions(x86_ether_seeded_reads_test PRIVATE MUNDO_X_PC_STATE_RAM=1)
+    target_link_libraries(x86_ether_seeded_reads_test PRIVATE Threads::Threads)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(x86_ether_seeded_reads_test PRIVATE -O2 -frounding-math)
+    endif()
+    add_test(NAME x86_ether_seeded_reads COMMAND x86_ether_seeded_reads_test)
+    set_tests_properties(x86_ether_seeded_reads PROPERTIES SKIP_RETURN_CODE 77)
     set_tests_properties(x86_alu64_oracle x86_enter_oracle PROPERTIES SKIP_RETURN_CODE 77)
 endif()

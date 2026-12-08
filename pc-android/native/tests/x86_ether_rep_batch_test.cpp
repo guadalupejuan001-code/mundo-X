@@ -75,6 +75,40 @@ void real_copy() {
   }
 }
 
+void overlap_in_safe_direction() {
+  constexpr unsigned elements = 128, width = 2, gap = 13;
+  constexpr std::uint64_t address = 0x2800;
+  for (const bool backward : {false, true}) {
+    Cpu scalar, batched;
+    std::array<std::uint8_t, elements * width + gap + 2> initial;
+    for (unsigned i = 0; i < initial.size(); ++i) initial[i] = std::uint8_t(i * 37U + 11);
+    for (auto* cpu : {&scalar, &batched}) {
+      cpu->reset(0, 0x7c00);
+      emit(*cpu, 0x7c00, {0xf3,0xa5,0xf4});
+      cpu->memory.write_block(address - 1, initial.data(), initial.size());
+      const auto start = address + (backward ? (elements - 1) * width : 0);
+      cpu->regs[Cpu::ESI] = start + (backward ? 0 : gap);
+      cpu->regs[Cpu::EDI] = start + (backward ? gap : 0);
+      cpu->regs[Cpu::ECX] = elements;
+      cpu->set_flag(Cpu::DF, backward);
+      expect_step(*cpu);
+    }
+    require(batched.try_rep_batch(32) == 32 && batched.last_rep_batch_bytes() == 64 &&
+            batched.overlapping_rep_copy_bytes() == 64 && batched.eip == 0x7c00,
+            "the safe overlapping transfer did not retire precisely 512 bits");
+    require(run_rep(batched, elements) == 1 && !run_rep(scalar, 1), "overlap did not finish");
+    auto actual = initial, expected = initial;
+    batched.memory.read_block(address - 1, actual.data(), actual.size());
+    scalar.memory.read_block(address - 1, expected.data(), expected.size());
+    require(actual == expected && actual.front() == initial.front() && actual.back() == initial.back() &&
+            batched.overlapping_rep_copy_bytes() == (elements - 1) * width &&
+            scalar.instructions == batched.instructions && scalar.regs == batched.regs &&
+            scalar.eflags == batched.eflags && scalar.eip == batched.eip,
+            "overlapping blocks changed the guest's sequential copy result");
+  }
+  std::cout << "ETHER_OVERLAP_COPY_PASS bytes=64 directions=2 steps=1\n";
+}
+
 void restart_and_fallback() {
   Cpu cpu(2 * 1024 * 1024, 2 * MemoryFabric::kPageSize);
   cpu.reset(0, 0x1000);
@@ -255,6 +289,44 @@ void fill_under_pressure() {
             << " available_payload_bytes=" << sizeof(std::uint64_t) << '\n';
 }
 
+void zero_fill_implicit_spans() {
+  constexpr auto page = MemoryFabric::kPageSize;
+  constexpr std::uint32_t target = 0x30000, code = 0x8000;
+  constexpr unsigned elements = 17;
+  for (const bool rep : {true, false}) {
+    Cpu scalar(2 * 1024 * 1024), batched(2 * 1024 * 1024, 3 * page);
+    const unsigned width = rep ? 4 : 1;
+    const unsigned steps_per_element = rep ? 1 : 4;
+    for (auto* cpu : {&scalar, &batched}) {
+      protected_fixture(*cpu);
+      if (!rep) emit(*cpu, code, {0xc6,0x02,0x00,0x42,0x83,0xe9,0x01,0x75,0xf7});
+      cpu->regs[Cpu::EAX] = 0x100000000ULL;
+      cpu->regs[rep ? Cpu::EDI : Cpu::EDX] = target - width;
+      cpu->regs[Cpu::ECX] = elements;
+      cpu->write8(target - width - 1, 0x5a);
+      for (unsigned i = 0; i < steps_per_element; ++i) expect_step(*cpu);
+    }
+    require(batched.memory.allocated_bytes() == batched.memory.budget_bytes(),
+            "fixture must leave no dense room for the implicit zero page");
+    batched.memory.enable_code_page_versions(true);
+    const auto version = batched.memory.watch_code_page(target);
+    const auto steps = (elements - 1) * steps_per_element;
+    const auto completed = rep ? batched.try_rep_batch(steps) : batched.try_zero_loop_batch(steps);
+    require(completed == steps && batched.memory.allocated_pages() == 3 && version &&
+                batched.memory.code_page_version(target) != version,
+            "partial zero fill must keep implicit RAM and notify code watches");
+    for (unsigned i = 0; i < steps; ++i) expect_step(scalar);
+    require(batched.regs == scalar.regs && batched.eip == scalar.eip &&
+                batched.instructions == scalar.instructions && batched.eflags == scalar.eflags,
+            "partial zero fill changed architectural state");
+    require(batched.read8(target - width - 1) == 0x5a, "zero fill changed the preceding byte");
+    for (unsigned i = 0; i <= elements * width; ++i)
+      require(batched.read8(target - width + i) == scalar.read8(target - width + i),
+              "partial zero fill changed guest bytes");
+  }
+  std::cout << "ETHER_ZERO_FILL_IMPLICIT_PASS rep_stos=1 counted_loop=1 code_watch=1 resident_cap=1\n";
+}
+
 void resident_copy() {
   constexpr std::uint64_t from = 0x1101, to = 0x2203;
   constexpr std::array<std::uint8_t, 5> input{0xf5,0x10,0x34,0x77,0x98};
@@ -274,6 +346,69 @@ void resident_copy() {
   memory.attach_window(to + 1, 1, [](std::uint64_t){return std::uint8_t{0};},
                        [](std::uint64_t,std::uint8_t){});
   require(!memory.try_copy_resident_block(from, to, input.size()), "Ether callbacks must remain observable");
+}
+
+void copy_to_implicit_pages() {
+  constexpr auto page = MemoryFabric::kPageSize;
+  constexpr std::uint32_t from = 0x32000, to = 0x11c1c000, copy_ip = 0x8002;
+  constexpr auto bytes = 17 * page;
+  std::vector<std::uint8_t> input(bytes);
+  for (std::size_t i = 0; i < input.size(); ++i) input[i] = std::uint8_t(i ^ (i >> 3) ^ (i >> 7));
+
+  Cpu scalar(300 * 1024 * 1024), batched(300 * 1024 * 1024);
+  for (auto* cpu : {&scalar, &batched}) {
+    protected_fixture(*cpu);
+    cpu->memory.write_block(from, input.data(), input.size());
+    cpu->eip = copy_ip;
+    cpu->regs[Cpu::ESI] = from;
+    cpu->regs[Cpu::EDI] = to;
+    cpu->regs[Cpu::ECX] = bytes / sizeof(std::uint32_t);
+    cpu->set_flag(Cpu::CF, true);
+  }
+  batched.memory.enable_code_page_versions(true);
+  const auto watch = batched.memory.watch_code_page(to + page);
+  expect_step(batched);
+  std::uint64_t direct_bytes = 0;
+  while (batched.eip == copy_ip) {
+    require(batched.try_rep_batch(page / sizeof(std::uint32_t)) > 0, "REP MOVSD batch did not advance");
+    direct_bytes += batched.last_rep_direct_page_copy_bytes();
+  }
+  while (scalar.eip == copy_ip) expect_step(scalar);
+  require(direct_bytes == bytes - page && watch &&
+              batched.memory.code_page_version(to + page) != watch,
+          "Only untouched destination pages may be copied directly, and code watches must be notified");
+  require(batched.regs == scalar.regs && batched.eflags == scalar.eflags &&
+              batched.eip == scalar.eip && batched.instructions == scalar.instructions,
+          "Direct page copies changed the architectural REP MOVSD state");
+  std::vector<std::uint8_t> result(bytes);
+  batched.memory.read_block(to, result.data(), result.size());
+  require(result == input, "Direct REP MOVSD changed guest bytes");
+  batched.memory.read_block(from, result.data(), result.size());
+  require(result == input, "Direct REP MOVSD changed source bytes");
+
+  MemoryFabric capped(3 * page, page);
+  capped.write_block(0, input.data(), page);
+  if constexpr (MemoryFabric::kUsesStateRam) {
+    require(capped.try_copy_to_implicit_page(0, page) && capped.allocated_bytes() == page &&
+                capped.read_byte(page + 1) == input[1],
+            "resident Ether must share the implicit destination at the payload budget");
+    for (std::size_t i = 0; i < bytes; i += page)
+      require(batched.memory.resident_ram_span(from + i, page) ==
+                  batched.memory.resident_ram_span(to + i, page),
+              "REP MOVSD materialized an unnecessary second field vector");
+  } else {
+    require(!capped.try_copy_to_implicit_page(0, page) && capped.allocated_pages() == 1 &&
+                capped.read_byte(page + 1) == 0,
+            "A direct copy must leave existing memory intact when the resident budget is full");
+  }
+  MemoryFabric mapped(3 * page);
+  mapped.write_block(0, input.data(), page);
+  mapped.attach_window(page + 1, 1, [](std::uint64_t) { return std::uint8_t{0x7b}; },
+                       [](std::uint64_t, std::uint8_t) {});
+  require(!mapped.try_copy_to_implicit_page(0, page) && mapped.allocated_pages() == 1,
+          "The direct path must reject mapped devices without creating a destination page");
+  std::cout << "ETHER_REP_DIRECT_COPY_PASS bytes=" << bytes
+            << " direct_bytes=" << direct_bytes << " exact_registers=1 exact_bytes=1\n";
 }
 
 struct BenchResult {
@@ -320,12 +455,15 @@ BenchResult measure(bool use_batches) {
 int main() {
   try {
     real_copy();
+    overlap_in_safe_direction();
     restart_and_fallback();
     a20_alias();
     irq_checkpoint();
     copy_under_pressure();
     fill_under_pressure();
+    zero_fill_implicit_spans();
     resident_copy();
+    copy_to_implicit_pages();
     const auto scalar = measure(false), batched = measure(true);
     require(scalar.steps == batched.steps && batched.batches > 0 && batched.patterns == 256 &&
             !scalar.patterns, "REP changed step count or failed to compact full STOS pages");

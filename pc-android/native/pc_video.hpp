@@ -4,6 +4,7 @@
 #include "vga_bios_font.hpp"
 #include <array>
 #include <cstring>
+#include <optional>
 
 namespace cosmic_pc {
 
@@ -31,10 +32,10 @@ class PcVideo {
   static constexpr std::uint64_t kApertureBytes = 128ULL * 1024 * 1024;
   static constexpr std::uint64_t kBiosTablesAddress = 0xc0000;
   static constexpr unsigned kBiosFontHeight = 16;
-  inline static constexpr std::array<PcVideoMode, 8> kModes{{
+  inline static constexpr std::array<PcVideoMode, 9> kModes{{
     {0x140, 640, 480}, {0x141, 800, 600}, {0x142, 1024, 768},
     {0x143, 1280, 720}, {0x144, 1920, 1080}, {0x145, 2560, 1440},
-    {0x146, 3840, 2160}, {0x147, 7680, 4320}
+    {0x146, 3840, 2160}, {0x147, 7680, 4320}, {0x148, 2340, 1080}
   }};
 
   static bool available(const MemoryFabric& ram) noexcept {
@@ -51,6 +52,20 @@ class PcVideo {
   }
   PcVideoInfo info() const noexcept { return info_; }
   std::uint16_t current_vbe_mode() const noexcept { return current_vbe_mode_; }
+  std::optional<std::uint32_t> input(std::uint16_t port, unsigned width) const noexcept {
+    switch (port & 0xfffeU) {
+      case kGraphicsIndexPort: return graphics_.input(port & 1U, width);
+      case kSequencerIndexPort: return sequencer_.input(port & 1U, width);
+      default: return std::nullopt;
+    }
+  }
+  bool output(std::uint16_t port, unsigned width, std::uint32_t value) noexcept {
+    switch (port & 0xfffeU) {
+      case kGraphicsIndexPort: return graphics_.output(port & 1U, width, value, 0x0f, kGraphicsMasks);
+      case kSequencerIndexPort: return sequencer_.output(port & 1U, width, value, 0x07, kSequencerMasks);
+      default: return false;
+    }
+  }
   void watch_writes(MemoryFabric& ram) const {
     ram.enable_write_watch(info_.physical_address, info_.byte_size,
                            available(ram) ? kApertureBytes : info_.byte_size);
@@ -61,6 +76,25 @@ class PcVideo {
     info_ = text;
     info_.mode = mode;
     current_vbe_mode_ = mode | (preserve ? 0x8000 : 0);
+    graphics_ = {kTextGraphicsRegisters};
+    sequencer_ = {kTextSequencerRegisters};
+  }
+  bool set_linear_mode(MemoryFabric& ram,const PcVideoMode& mode,bool preserve=false) {
+    if (!available(ram)) return false;
+    PcVideoInfo next;
+    next.graphics = true;
+    next.mode = mode.id;
+    next.width = mode.width;
+    next.height = mode.height;
+    next.pitch = std::uint32_t(mode.width) * 4;
+    next.physical_address = kFramebufferAddress;
+    next.byte_size = std::uint64_t(next.pitch) * next.height;
+    if (!next.byte_size || next.byte_size > kApertureBytes) return false;
+    if (!preserve) ram.fill(next.physical_address,0,static_cast<std::size_t>(next.byte_size));
+    ram.move_write_watch(next.physical_address,next.byte_size);
+    info_ = next;
+    current_vbe_mode_ = mode.id | 0x4000 | (preserve ? 0x8000 : 0);
+    return true;
   }
   void reset(MemoryFabric& ram) {
     text_mode(ram, 3);
@@ -177,22 +211,7 @@ class PcVideo {
       const auto* mode = find_mode(request & 0x1ff);
       // CRTC, reserved bits and banked access have no implementation.
       if (!mode || (request & 0x3e00) || !(request & 0x4000)) { failure(cpu); return; }
-      PcVideoInfo candidate;
-      candidate.graphics = true;
-      candidate.mode = mode->id;
-      candidate.width = mode->width;
-      candidate.height = mode->height;
-      candidate.pitch = std::uint32_t(mode->width) * 4;
-      candidate.physical_address = kFramebufferAddress;
-      candidate.byte_size = std::uint64_t(candidate.pitch) * candidate.height;
-      if (candidate.byte_size > kApertureBytes) { failure(cpu); return; }
-      // Clear only the one reported image. Sparse zero pages remain absent;
-      // preserve bit15 leaves every pixel (including X bytes) unchanged.
-      if (!(request & 0x8000))
-        cpu.memory.fill(kFramebufferAddress, 0, static_cast<std::size_t>(candidate.byte_size));
-      cpu.memory.move_write_watch(candidate.physical_address, candidate.byte_size);
-      info_ = candidate;
-      current_vbe_mode_ = request;
+      if (!set_linear_mode(cpu.memory,*mode,request & 0x8000)) { failure(cpu); return; }
       success(cpu);
       return;
     }
@@ -236,6 +255,45 @@ class PcVideo {
   }
 
  private:
+  // IBM PS/2 Hardware Interface Technical Reference, Video Subsystems,
+  // pp. 2-45 through 2-52 and 2-76 through 2-86. The linear VBE framebuffer
+  // has its own mode, address and pixel format.
+  static constexpr std::uint16_t kGraphicsIndexPort = 0x3ce, kSequencerIndexPort = 0x3c4;
+  inline static constexpr std::array<std::uint8_t, 9> kGraphicsMasks{
+    0x0f, 0x0f, 0x0f, 0x1f, 0x03, 0x7b, 0x0f, 0x0f, 0xff};
+  inline static constexpr std::array<std::uint8_t, 9> kTextGraphicsRegisters{
+    0, 0, 0, 0, 0, 0x10, 0x0e, 0, 0xff};
+  inline static constexpr std::array<std::uint8_t, 5> kSequencerMasks{
+    0x03, 0x3d, 0x0f, 0x3f, 0x0e};
+  inline static constexpr std::array<std::uint8_t, 5> kTextSequencerRegisters{
+    0x03, 0, 0x03, 0, 0x02};
+
+  template <std::size_t Count>
+  struct IndexedVgaRegisters {
+    std::array<std::uint8_t, Count> values;
+    std::uint8_t index = 0;
+
+    std::uint8_t data() const noexcept {
+      return index < values.size() ? values[index] : 0xff;
+    }
+    std::optional<std::uint32_t> input(unsigned offset, unsigned width) const noexcept {
+      if (width == 1) return offset ? data() : index;
+      if (offset == 0 && width == 2) return index | (std::uint32_t(data()) << 8);
+      return std::nullopt;
+    }
+    bool output(unsigned offset, unsigned width, std::uint32_t value,
+                std::uint8_t index_mask, const std::array<std::uint8_t, Count>& masks) noexcept {
+      if (offset == 0 && (width == 1 || width == 2)) {
+        index = std::uint8_t(value & index_mask);
+        if (width == 1) return true;
+        value >>= 8; // OUTW writes the index first and the data at the next port.
+      } else if (offset != 1 || width != 1) {
+        return false;
+      }
+      if (index < values.size()) values[index] = std::uint8_t(value & masks[index]);
+      return true;
+    }
+  };
   static constexpr unsigned kFontHighVector = 0x1f, kFontActiveVector = 0x43;
   // Keep the VBE info block and OEM strings at C000:0000..00FF.
   static constexpr unsigned kFont8Offset = 0x0100, kFont14Offset = 0x0900, kFont16Offset = 0x1700;
@@ -291,6 +349,8 @@ class PcVideo {
   static_assert(kFont16AltOffset + AlternateFont<16>{}.size() <= 0x3000);
   PcVideoInfo info_;
   std::uint16_t current_vbe_mode_ = 3;
+  IndexedVgaRegisters<9> graphics_{kTextGraphicsRegisters};
+  IndexedVgaRegisters<5> sequencer_{kTextSequencerRegisters};
   static void success(Cpu& cpu) { cpu.set_reg16(Cpu::EAX, 0x004f); }
   static void failure(Cpu& cpu) { cpu.set_reg16(Cpu::EAX, 0x014f); }
   static constexpr std::uint32_t bios_pointer(std::uint16_t offset) {

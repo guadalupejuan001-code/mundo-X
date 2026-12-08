@@ -9,6 +9,11 @@ on:
       - "native/include/mundo_x/experimental/ether_transform.hpp"
       - "native/src/ether_*.cpp"
       - "pc-android/native/x86_cpu.hpp"
+      - "pc-android/native/x86_ether_arm64.hpp"
+      - "pc-android/native/x86_ether_arm64.inc"
+      - "pc-android/native/x86_affine_ram_rotate_loop.inc"
+      - "pc-android/native/tests/x86_ether_arm64_test.cpp"
+      - "pc-android/native/tests/x86_ether_ram_benchmark.cpp"
       - "pc-android/native/sparse_ram.hpp"
       - "pc-android/native/memory_fabric.hpp"
       - "pc-android/native/tests/sparse_ram_test.cpp"
@@ -70,6 +75,42 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 3
+      - name: Measure the observed x64 RAM instructions on ARM64
+        if: matrix.architecture == 'aarch64'
+        shell: bash
+        env:
+          BASELINE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/ether-ram-base"
+          mkdir "$base"
+          revision="${BASELINE_SHA:-HEAD^}"
+          if ! git cat-file -e "$revision^{commit}"; then
+            git fetch --no-tags --depth 1 origin "$revision"
+          fi
+          git archive "$revision" native/include pc-android/native | tar -x -C "$base"
+          source=pc-android/native/tests/x86_ether_ram_benchmark.cpp
+          g++ -std=c++17 -O2 -pthread -I "$base/native/include" -I "$base/pc-android/native" \
+            "$source" -o "$RUNNER_TEMP/ether-ram-before"
+          g++ -std=c++17 -O2 -pthread -I native/include -I pc-android/native \
+            "$source" -o "$RUNNER_TEMP/ether-ram-after"
+          "$RUNNER_TEMP/ether-ram-before" | sed 's/^/parent /' | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/ether-ram-after" | sed 's/^/current /' | tee -a "$GITHUB_STEP_SUMMARY"
+          for revision in before after after before; do
+            "$RUNNER_TEMP/ether-ram-$revision" --rotations | sed "s/^/$revision /" | tee -a "$GITHUB_STEP_SUMMARY"
+            "$RUNNER_TEMP/ether-ram-$revision" --affine-ram | sed "s/^/$revision /" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          source=pc-android/native/tests/x86_ether_counter_loop_test.cpp
+          g++ -std=c++17 -O2 -DNDEBUG -frounding-math -pthread \
+            -I "$base/native/include" -I "$base/pc-android/native" \
+            "$source" -o "$RUNNER_TEMP/ether-mixed-parent"
+          g++ -std=c++17 -O2 -DNDEBUG -frounding-math -pthread \
+            -I native/include -I pc-android/native \
+            "$source" -o "$RUNNER_TEMP/ether-mixed-current"
+          for revision in parent current current parent; do
+            "$RUNNER_TEMP/ether-mixed-$revision" --measure-mixed | sed "s/^/$revision /" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - name: Test the original Ether Next and canonical guest integration
         shell: bash
         run: |
@@ -146,13 +187,15 @@ jobs:
         run: |
           set -euo pipefail
           cmake --build build/ether-next --parallel 2 --target \
-            x86_ether_rep_batch_test x86_ether_shift_loop_test sparse_ram_test boot_hotspots_test x86_ram_backing_test \
+            x86_ether_arm64_test x86_ether_rep_batch_test x86_ether_shift_loop_test sparse_ram_test boot_hotspots_test x86_ram_backing_test \
             x86_bit_scan_test x86_invlpg_test x86_long_mode_test x86_long_null_ss_test \
             x86_far_transfer64_test x86_system64_test x86_alu64_oracle_test \
             pc_memory_test pc_memory_fabric_test
           ctest --test-dir build/ether-next --output-on-failure -V \
-            -R '^(x86_ether_rep_batch|x86_ether_shift_loop|sparse_ram|boot_hotspots|x86_ram_backing|x86_bit_scan|x86_invlpg|x86_long_mode|x86_long_null_ss|x86_far_transfer64|x86_system64|x86_alu64_oracle|pc_memory|pc_memory_fabric)$' \
+            -R '^(x86_ether_arm64|x86_ether_rep_batch|x86_ether_shift_loop|sparse_ram|boot_hotspots|x86_ram_backing|x86_bit_scan|x86_invlpg|x86_long_mode|x86_long_null_ss|x86_far_transfer64|x86_system64|x86_alu64_oracle|pc_memory|pc_memory_fabric)$' \
             | tee build/ether-next/ether-boot-cycles.log
+          build/ether-next/pc-android/x86_long_mode_test --measure-scan \
+            | tee -a build/ether-next/ether-boot-cycles.log
       - uses: actions/upload-artifact@v4
         with:
           name: ether-boot-cycles-${{ matrix.architecture }}
