@@ -236,6 +236,21 @@ class MemoryFabric {
     if (write_watch_) write_watch_->clear();
   }
 
+  // Vigilantes de dispositivo: además del vigilante del video, cada dispositivo (p. ej. la ventana
+  // QRAM de reverseGPU) anota qué páginas de su tramo escribió el invitado, sin revisarlas después.
+  std::size_t add_device_watch(std::uint64_t base, std::size_t bytes) {
+    check_range(base, bytes);
+    if (!bytes || bytes / kPageSize >= UINT32_MAX || overlaps_window(base, bytes))
+      throw std::invalid_argument("MemoryFabric device watch size");
+    device_watches_.push_back(std::make_unique<WriteWatch>(bytes));
+    device_watches_.back()->range(base, bytes);
+    device_watches_.back()->clear();
+    return device_watches_.size() - 1;
+  }
+  const WriteWatch& device_watch(std::size_t id) const { return *device_watches_.at(id); }
+  void acknowledge_device_watch(std::size_t id) { device_watches_.at(id)->clear(); }
+  void remove_device_watches() noexcept { device_watches_.clear(); }
+
   void enable_code_page_versions(bool enabled) noexcept {
     if (!enabled) code_page_versions_.reset();
     else if (!code_page_versions_)
@@ -562,10 +577,12 @@ class MemoryFabric {
   void note_write(std::uint64_t offset, std::size_t count) noexcept {
     if (may_touch_page_tables(offset, count)) invalidate_page_tables();
     if (write_watch_ && count) write_watch_->note(offset, count);
+    for (auto& watch : device_watches_) if (count) watch->note(offset, count);
     if (code_page_versions_ && count) code_page_versions_->note(offset, count);
   }
   SparseRam ram_;
   std::unique_ptr<WriteWatch> write_watch_;
+  std::vector<std::unique_ptr<WriteWatch>> device_watches_;
   std::unique_ptr<CodePageVersions> code_page_versions_;
   std::uint64_t base_ = 0;
   std::size_t bytes_ = 0;
