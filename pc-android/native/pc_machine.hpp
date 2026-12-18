@@ -75,6 +75,17 @@ class PcMachine {
     return installed_bytes + kFixedReservedBytes + (pci_mmio ? kPciMmioBytes : 0);
   }
   void reserve_pci_mmio(bool enabled) noexcept { pci_mmio_reserved_ = enabled; }
+  // Memoria de dispositivo: un tramo de la RAM lógica (QRAM) que pertenece a un dispositivo PCI
+  // (la ventana de memoria de reverseGPU). Sigue siendo RAM de la máquina para la CPU y la GPU,
+  // pero el E820 la marca reservada para que el sistema invitado no la use como RAM general.
+  void reserve_device_memory(std::uint64_t base, std::uint64_t bytes) {
+    if (!bytes) { device_memory_ = {}; return; }
+    if (base < kLegacyPhysicalLimit || base % 4096 || bytes % 4096 || base + bytes > cpu.memory.size() ||
+        base + bytes < base)
+      throw std::invalid_argument("La memoria de dispositivo debe estar en RAM alta, alineada a página.");
+    device_memory_ = {base, bytes};
+  }
+  std::pair<std::uint64_t, std::uint64_t> device_memory() const noexcept { return device_memory_; }
   bool pci_mmio_reserved() const noexcept { return pci_mmio_reserved_; }
   static constexpr std::uint32_t kVirtualCyclesPerSecond = 3579545;
   static constexpr unsigned kPitClockDivider = 3; // Both timers derive from the same oscillator.
@@ -774,6 +785,7 @@ class PcMachine {
   bool yield_requested_=false;
   bool bios_hard_disk_attached_=false;
   bool pci_mmio_reserved_=false;
+  std::pair<std::uint64_t, std::uint64_t> device_memory_{};
   GuestRestart guest_restart_=GuestRestart::None;
   BootModeProgress boot_mode_progress_;
   BootAcceleration boot_acceleration_;
@@ -1115,7 +1127,7 @@ class PcMachine {
   }
   struct BiosMemoryRegion { std::uint64_t base, length; std::uint32_t type; };
   struct BiosMemoryMap {
-    std::array<BiosMemoryRegion, 9> regions{};
+    std::array<BiosMemoryRegion, 11> regions{};
     std::size_t count = 0;
     void append(std::uint64_t base, std::uint64_t end, std::uint32_t type) noexcept {
       if (end > base) regions[count++] = {base, end - base, type};
@@ -1143,7 +1155,14 @@ class PcMachine {
     map.append(next, below_mmio, 1);
     // The IOAPIC and LAPIC live in the reserved high MMIO area.
     map.append(below_mmio, std::min(top, kLegacyPhysicalLimit), 2);
-    map.append(kLegacyPhysicalLimit, top, 1);
+    const auto [device_base, device_bytes] = device_memory_;
+    if (device_bytes && device_base >= kLegacyPhysicalLimit && device_base + device_bytes <= top) {
+      map.append(kLegacyPhysicalLimit, device_base, 1);
+      map.append(device_base, device_base + device_bytes, 2);
+      map.append(device_base + device_bytes, top, 1);
+    } else {
+      map.append(kLegacyPhysicalLimit, top, 1);
+    }
     return map;
   }
   void memory_bios(){
