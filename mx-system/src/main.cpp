@@ -2,6 +2,7 @@
 #include "interpreter.hpp"
 #include "llvm.hpp"
 #include "pipeline.hpp"
+#include "arm64/backend.hpp"
 #include "mundo_x/mxlang.hpp"
 #include <fstream>
 #include <iostream>
@@ -45,11 +46,11 @@ static void header(const mx::Program& p) {
     std::cout<<"#ifdef __cplusplus\n}\n#endif\n";
 }
 static void help(){
-    std::cout<<"MX sistemas 0.3\n"
+    std::cout<<"MX sistemas 0.4\n"
       "  mx check|plan|ir|llvm|header programa.mx [--local|--raw]\n"
       "  mx run programa.mx funcion [numeros...] [--mem=bytes] [--budget=pasos] [--sparse] [--local|--raw]\n"
       "  mx obj|asm programa.mx salida [--target=arm64|x86_64|host] [--native|--dotprod] [--local|--raw]\n"
-      "  mx obj acepta --split o --whole\n"
+      "  mx obj acepta --backend=mx --target=arm64 [--dotprod] o --backend=llvm [--split|--whole]\n"
       "  Opciones de sistemas: --jobs=1..32 --cache=DIR|--no-cache --trace\n"
       "  Selección para ir, plan, header, llvm, obj y asm: --entry=funcion\n"
       "  mx xasm circuito.mx\n";
@@ -82,19 +83,25 @@ int main(int argc,char** argv) try {
         else if(s.rfind("--parts=",0)==0 && mode=="llvm" && s.size()>8)opt.parts=s.substr(8);
         else if(s.rfind("--entry=",0)==0 && mode!="run" && mode!="check" && s.size()>8)opt.entry=s.substr(8);
         else if(s=="--sparse" && mode=="run") sparse=true;
-        else if(s=="--dotprod" && mode=="llvm") opt.dot=true;
+        else if(s=="--dotprod" && (mode=="llvm" || mode=="a64")) opt.dot=true;
         else if(mode!="run") throw std::runtime_error("opción inesperada: "+s);
         else if(s.rfind("--mem=",0)==0) mem=num(s.substr(6));
         else if(s.rfind("--budget=",0)==0) budget=num(s.substr(9));
         else args.push_back(num(s));
     }
     if(opt.raw && opt.local) throw std::runtime_error("elige --raw o --local");
-    if(mode!="check" && mode!="header" && mode!="llvm" && mode!="ir" && mode!="plan" && mode!="run"){
+    if(mode!="a64" && mode!="check" && mode!="header" && mode!="llvm" && mode!="ir" && mode!="plan" && mode!="run"){
         help();return 2;
     }
     auto compilation=mx::pipeline::build(source(path),opt,mode);
     const auto& p=compilation.program;
     const auto& stats=compilation.stats;
+    if(mode=="a64"){
+        auto bytes=mx::a64::object(compilation,opt,std::cerr);
+        if(opt.trace)compilation.trace.print(std::cerr,opt);
+        std::cout.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+        return std::cout.flush().good()?0:1;
+    }
     if(opt.trace)compilation.trace.print(std::cerr,opt);
     if(mode=="plan"){
         const auto& g=stats.graph;

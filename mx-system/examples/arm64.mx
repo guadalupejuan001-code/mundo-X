@@ -1,0 +1,56 @@
+backend system;
+
+# Operaciones de memoria con inversión del orden de los bytes.
+fn desde16(dir:u64) -> u64 { return bswap16(load16(dir)); }
+fn desde32(dir:u64) -> u64 { return bswap32(load32(dir)); }
+fn desde64(dir:u64) -> u64 { return bswap64(load64(dir)); }
+fn hacia16(dir:u64, x:u64) -> u64 { store16(dir, bswap16(x)); return 0; }
+fn hacia32(dir:u64, x:u64) -> u64 { store32(dir, bswap32(x)); return 0; }
+fn hacia64(dir:u64, x:u64) -> u64 { store64(dir, bswap64(x)); return 0; }
+
+fn arit(x:u64, y:u64, b:u64) -> u64 { return x*y+b; }
+
+fn fijo(s:u64) -> u64 {
+    var i=0;
+    var x=s;
+    while i<1000000000 { x=x*3+7; i=i+1; }
+    return x;
+}
+
+fn salto(n:u64, s:u64, m:u64, b:u64) -> u64 {
+    var i=0;
+    var x=s;
+    while i<n { x=x*m+b; i=i+1; }
+    return x;
+}
+
+fn energia(p:u64,n:u64,fondo:u64,i:u64,x:u64) -> u64 {
+    fill8(p,n,fondo);
+    store8(p+i,x);
+    return dot_i8(p,p,n);
+}
+
+fn punto(a:u64,b:u64,n:u64) -> u64 { return dot_i8(a,b,n); }
+fn buscar(p:u64,n:u64,b:u64) -> u64 { return find8(p,n,b); }
+fn mover(dst:u64,src:u64,n:u64) -> u64 { copy(dst,src,n); return n; }
+
+# Las escrituras anteriores al primer error tienen que sobrevivir.
+fn parte(p:u64,n:u64) -> u64 {
+    if n==0 { return load32(p)/n; }
+    return load32(p)/n + load8(p+1)%n;
+}
+fn ruta(p:u64,n:u64,x:u64) -> u64 {
+    store8(0,x);
+    let z=parte(p,n);
+    store8(1,z);
+    return x+z;
+}
+
+# Los argumentos que no caben en registros viajan por la pila.
+fn suma_larga(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64,h:u64,
+              i:u64,j:u64,k:u64,l:u64,m:u64,n:u64,o:u64,p:u64) -> u64 {
+    return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i+10*j+11*k+12*l+13*m+14*n+15*o+16*p;
+}
+fn cadena(x:u64) -> u64 {
+    return suma_larga(x,x+1,x+2,x+3,x+4,x+5,x+6,x+7,x+8,x+9,x+10,x+11,x+12,x+13,x+14,x+15)+x;
+}

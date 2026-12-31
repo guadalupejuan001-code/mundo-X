@@ -22,10 +22,11 @@ if (( $# < 3 )); then "$compiler" --help; exit 2; fi
 kind=$1; src=$2; dst=$3; shift 3
 if [[ "$dst" == -* || "$src" -ef "$dst" || -d "$dst" ]]; then echo 'Ruta de salida no válida' >&2; exit 2; fi
 target=host; flags=(); opts=(); dot=0; tune=0
-split=auto; native_opts=()
+split=auto; native_opts=(); backend=llvm
 while (( $# )); do
   case "$1" in
     --target=arm64|--target=x86_64|--target=host) target=${1#*=} ;;
+    --backend=mx|--backend=llvm) backend=${1#*=} ;;
     --native) tune=1 ;;
     --dotprod) dot=1; opts+=(--dotprod) ;;
     --split|--whole)
@@ -38,6 +39,19 @@ while (( $# )); do
   esac
   shift
 done
+if [[ $backend == mx ]]; then
+    if [[ $kind != obj || $split != auto || $tune == 1 || $target == x86_64 ||
+          ( $target == host && $(uname -m) != aarch64 ) ]]; then
+        echo 'El emisor directo requiere obj --backend=mx --target=arm64 [--dotprod], sin --native, --whole ni --split' >&2
+        exit 2
+    fi
+    # Keep the previous output intact on any failure. One direct path only.
+    tmp=$(mktemp -- "${dst}.tmp.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    "$compiler" a64 "$src" "${opts[@]}" "$cache" > "$tmp"
+    mv -T -- "$tmp" "$dst"
+    exit 0
+fi
 if (( tune )); then
   if [[ "$target" != host || "$dot" == 1 ]]; then echo 'Usa --native solo con host y sin --dotprod' >&2; exit 2; fi
   if [[ $(uname -m) == aarch64 ]]; then flags+=(-mcpu=native); else flags+=(-march=native); fi
