@@ -17,6 +17,7 @@ U c_guardar64(B*,U,U*,U,U);
 U c_buscar(B*,U,U*,U,U,U);
 U c_limpiar_y_buscar(B*,U,U*,U,U);
 U c_regla(B*,U,U*,U,U);
+U c_sdot(B*,U,U*,U,U,U);
 U c_puntuar(B*,U,U*,U,U,U);
 }
 using Data=std::vector<B>;
@@ -65,6 +66,9 @@ int main(){
     compare("load32",c_leer32,mx_leer32,1000000,v);
     compare("store64",c_guardar64,mx_guardar64,1000000,v,U(0x0102030405060708ULL));
     compare("dot_i8_8192",c_puntuar,mx_puntuar,5000,v,U(16384),U(8192));
+#ifdef ENABLE_C_SDOT
+    compare("dot_sdot_8192",c_sdot,mx_puntuar,5000,v,U(16384),U(8192));
+#endif
     for(auto& x:v) if(x==255) x=0;
     compare("find8_4096_miss",c_buscar,mx_buscar,100000,v,U(4096),U(255));
     compare("fill_search_4096",c_limpiar_y_buscar,mx_limpiar_y_buscar,80000,v,U(4096));

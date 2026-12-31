@@ -1,0 +1,51 @@
+backend system;
+
+# Una salida observable por operación para que no se cancelen los errores.
+fn calc(op:u64, x:u64, y:u64) -> u64 {
+    if op == 0 { return x + y; }
+    if op == 1 { return x - y; }
+    if op == 2 { return x * y; }
+    if op == 3 { return x / y; }
+    if op == 4 { return x % y; }
+    if op == 5 { return x & y; }
+    if op == 6 { return x | y; }
+    if op == 7 { return x ^ y; }
+    if op == 8 { return x << y; }
+    if op == 9 { return x >> y; }
+    if op == 10 { return rotl(x,y); }
+    if op == 11 { return rotr(x,y); }
+    if op == 12 { return x == y; }
+    if op == 13 { return x != y; }
+    if op == 14 { return x < y; }
+    if op == 15 { return x <= y; }
+    if op == 16 { return x > y; }
+    if op == 17 { return x >= y; }
+    if op == 18 { return -x; }
+    if op == 19 { return ~x; }
+    if op == 20 { return !x; }
+    if op == 21 { return popcount(x); }
+    if op == 22 { return clz(x); }
+    if op == 23 { return ctz(x); }
+    if op == 24 { return bswap16(x); }
+    if op == 25 { return bswap32(x); }
+    return bswap64(x);
+}
+
+fn divide(x:u64, y:u64) -> u64 {
+    store8(1,11);
+    return x / y;
+}
+
+# La trampa conserva las escrituras anteriores y evita las posteriores.
+# La llamada debe ejecutarse aunque se descarte su resultado.
+fn nested(x:u64, y:u64) -> u64 {
+    store8(0,10);
+    divide(x,y);
+    store8(2,12);
+    return 99;
+}
+
+# Una carga fuera del intervalo debe detener la evaluación antes de divide.
+fn first(p:u64, y:u64) -> u64 {
+    return load8(p) + divide(8,y);
+}

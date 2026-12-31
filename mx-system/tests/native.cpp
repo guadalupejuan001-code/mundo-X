@@ -100,7 +100,7 @@ void overlap() {
 }
 
 void long_dots() {
-    for (U n : {65535,65536,65537,1048577}) {
+    for (U n : {0,1,63,64,65,65535,65536,65537,131071,131072,131073,1048577}) {
         Bytes b(2*n+1,128);
         // Both signs exceed i32 at the largest count. No saturating arithmetic.
         check("puntuar_positive",mx_puntuar,b,{16384*n,0,b},0,n+1,n);

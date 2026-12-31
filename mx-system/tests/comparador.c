@@ -46,3 +46,29 @@ u c_puntuar(ARGS,u b,u n){
     }
     return sum;
 }
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#include <arm_neon.h>
+// Control adicional. La misma instrucción SDOT y cuatro acumuladores.
+u c_sdot(ARGS,u b,u n){
+    CHECK(p,n); CHECK(b,n);
+    u total=0;
+    const u full=n&~(u)63;
+    for(u start=0;start<full;){
+        u end=full-start>65536?start+65536:full;
+        int32x4_t x0=vdupq_n_s32(0), x1=x0, x2=x0, x3=x0;
+        for(u i=start;i<end;i+=64){
+            const int8_t *left=(const int8_t *)(m+p+i);
+            const int8_t *right=(const int8_t *)(m+b+i);
+            x0=vdotq_s32(x0,vld1q_s8(left),vld1q_s8(right));
+            x1=vdotq_s32(x1,vld1q_s8(left+16),vld1q_s8(right+16));
+            x2=vdotq_s32(x2,vld1q_s8(left+32),vld1q_s8(right+32));
+            x3=vdotq_s32(x3,vld1q_s8(left+48),vld1q_s8(right+48));
+        }
+        total+=(u)vaddvq_s32(vaddq_s32(vaddq_s32(x0,x1),vaddq_s32(x2,x3)));
+        start=end;
+    }
+    for(u i=full;i<n;i++) total+=(u)((int32_t)(int8_t)m[p+i]*(int8_t)m[b+i]);
+    return total;
+}
+#endif
