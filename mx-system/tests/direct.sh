@@ -86,6 +86,10 @@ run_pair(){
     fi
     MX_CLANG=/bin/false ./mx obj examples/maquina.mx "$d/vm-mx.o" --backend=mx --target=arm64 --trace "$@"
     ./mx obj examples/maquina.mx "$d/vm-llvm.o" --backend=llvm --whole --target=arm64 --trace "$@"
+    if [[ $mode == base && $action == bench ]]; then
+        # Keep the actual guest dispatch and the installing wrapper in CI.
+        objdump -dr "$d/vm-mx.o" "$d/vm-llvm.o"
+    fi
     for prefix in "" vm-; do
         nm -g --defined-only "$d/${prefix}llvm.o" | awk '$3 ~ /^mx_/ {print $3, "llvm_"substr($3,4)}' > "$d/names"
         objcopy --redefine-syms="$d/names" "$d/${prefix}llvm.o" "$d/${prefix}reference.o"

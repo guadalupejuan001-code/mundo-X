@@ -17,14 +17,18 @@ inline void span(Code& a, unsigned offset, unsigned count, bool literal=false){
     a.cond(3,a.range_error);                             // b.lo
 }
 
-inline void memory(Code& a,const std::string& op){
+inline void memory(Code& a,const std::string& op,unsigned offset,unsigned value){
     const bool load=op[0]=='l';
     const auto bits=op.substr(load?4:5);
     const unsigned size=bits=="8"?0:bits=="16"?1:bits=="32"?2:bits=="64"?3:4;
     if(size>3)throw std::runtime_error("ancho de memoria A64 inválido");
-    span(a,9,1u<<size,true);
-    // LDR{B,H} W9/X9,[mem,X9] o STR{B,H} W10/X10,[mem,X9].
-    a.put((size<<30)|(load?0x38696809u:0x3829680au)|(a.context_base<<5));
+    // For one byte the unsigned comparison also rejects offset == size.
+    if(size==0){
+        a.put(0xeb00001fu|((a.context_base+1)<<16)|(offset<<5)); // cmp offset,size
+        a.cond(2,a.range_error);                                 // b.hs
+    }else span(a,offset,1u<<size,true);
+    a.put((size<<30)|(load?0x38606800u:0x38206800u)|(offset<<16)|
+          (a.context_base<<5)|value);
 }
 
 inline void fill(Code& a){
@@ -293,7 +297,7 @@ inline void operation(Code& a,const mx::Inst& t,bool dotprod){
         a.put(0xca0b0129u); // eor x9,x9,x11
         a.put(0xf2401d3fu); // tst x9,#255
         a.put(0x9a8a03e9u); // csel x9,xzr,x10,eq
-    }else if(op.rfind("load",0)==0 || op.rfind("store",0)==0)ops::memory(a,op);
+    }
     else if(op=="fill8")ops::fill(a);
     else if(op=="copy")ops::copy(a);
     else if(op=="find8")ops::find(a);

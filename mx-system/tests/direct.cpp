@@ -20,7 +20,7 @@ CONTROL(desde16); CONTROL(desde32); CONTROL(desde64);
 CONTROL(hacia16); CONTROL(hacia32); CONTROL(hacia64);
 CONTROL(arit); CONTROL(fijo); CONTROL(salto); CONTROL(energia);
 CONTROL(punto); CONTROL(buscar); CONTROL(mover); CONTROL(ruta);
-CONTROL(suma_larga); CONTROL(cadena); CONTROL(demo);
+CONTROL(suma_larga); CONTROL(cadena); CONTROL(demo); CONTROL(ejecutar);
 #undef CONTROL
 }
 namespace {
@@ -75,6 +75,15 @@ void words(unsigned width,Load a,Load b,Store c,Store d){
     }
 }
 
+// Count down in the guest, using all six opcodes. The branch targets
+// are bytes, so place a common loop at offset 2 and vary the entry point.
+// One load followed by a decrement, a taken branch to 2 or a fallthrough
+// to the same epilogue. The accumulator wraps modulo 256.
+void install(Bytes& mem,U pc,B x){
+    const Bytes program{1,x,2,255,5,2,3,24,4,24,0,0};
+    std::copy(program.begin(),program.end(),mem.begin()+pc);
+}
+
 void regions_and_vm(){
     // Put a second hit at the end to distinguish earliest and latest matches.
     for(U i=0;i<=256;++i){
@@ -113,6 +122,17 @@ void regions_and_vm(){
     };
     for(U i=0;i<256;i++)demo(25,i);
     for(U n=0;n<25;n++)demo(n,0x12345678);
+    for(unsigned x=0;x<=255;x++){
+        Bytes program(1280,0xa5);
+        U pc=256+16*(x&63);
+        install(program,0,1);
+        install(program,pc,B(x));
+        auto expected=program;
+        expected[24]=0;
+        U steps=4+2*(x?x:256);
+        CHECK(ejecutar,program,expected,0,0,pc,steps);
+        CHECK(ejecutar,program,expected,257,0,pc,steps-1);
+    }
 }
 
 void correctness(){
@@ -187,7 +207,7 @@ void correctness(){
     CHECK(mover,tail,tail,0,1,0,~U(0),2);
     CHECK(buscar,tail,tail,0,1,~U(0),1,5);
     regions_and_vm();
-    std::printf("MX04_PASS mode=%s seed=%llu pairs=%u movbe=%u range=%u divzero=%u max_dot=1048577 mini_vm=281 find_positions=257 overlap=2304 mixed_dot=130\n",
+    std::printf("MX04_PASS mode=%s seed=%llu pairs=%u movbe=%u range=%u divzero=%u max_dot=1048577 mini_vm=281 vm_loop=512 find_positions=257 overlap=2304 mixed_dot=130\n",
                 mode,(unsigned long long)seed,cases,movbe,range_errors,div_errors);
 }
 
@@ -262,6 +282,12 @@ void performance(){
     RUN("copy_4096",mover,[](auto f,B* p,U n,U* e,U i){return f(p,n,e,16384,i&31,4096);},4096);
     RUN("call",ruta,[](auto f,B* p,U n,U* e,U i){return f(p,n,e,4+(i&31),7,i);},500000);
     RUN("mini_vm",demo,[](auto f,B* p,U n,U* e,U i){return f(p,n,e,i);},200000);
+    // 64 input streams. With x in [128,191] there are 260..386 guest
+    // instructions per invocation (mean 323), including the halt itself.
+    // The compiler cannot see the bytecode when lowering ejecutar().
+    install(data,0,1);
+    for(U k=0;k<64;k++)install(data,256+16*k,B(128+k));
+    RUN("vm_loop",ejecutar,[](auto f,B* p,U n,U* e,U i){return f(p,n,e,256+16*(i&63),516);},2048);
 #undef RUN
 }
 } // namespace

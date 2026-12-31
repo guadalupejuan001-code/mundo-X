@@ -45,7 +45,8 @@ inline Function combine(const Function& src){
         if(disposable()){
             const auto& next=src.code[i+1];
             if(next.op=="mov" && next.args[0]==t.dst && next.dst!=t.dst &&
-               (binary(t.op) || t.op=="a64.madd" || t.op=="const" || t.op=="mov")){
+               (binary(t.op) || t.op=="a64.madd" || t.op=="const" || t.op=="mov" ||
+                t.op.rfind("load",0)==0)){
                 t.dst=next.dst;++i;
             }else if(next.op=="jz" && next.args[0]==t.dst){
                 if(t.op=="==" || t.op=="!=" || t.op==">=" || t.op=="<" ||
@@ -58,6 +59,26 @@ inline Function combine(const Function& src){
         f.code.push_back(std::move(t));
     }
     return f;
+}
+
+// Only eliminate a literal if the immediately following instruction is
+// its sole consumer. Labels and alternate entries cannot split this pair.
+inline std::vector<bool> immediate_pairs(const Function& f){
+    std::vector<unsigned> defs(f.regs),uses(f.regs);
+    for(int i=0;i<f.params;i++)defs[i]=1;
+    for(auto& t:f.code){
+        if(t.dst>=0)++defs[t.dst];
+        for(int r:t.args)++uses[r];
+    }
+    std::vector<bool> result(f.code.size());
+    for(std::size_t i=1;i<f.code.size();i++){
+        auto& literal=f.code[i-1];
+        auto& t=f.code[i];
+        if(literal.op!="const" || literal.imm>4095 || defs[literal.dst]!=1 ||
+           uses[literal.dst]!=1 || t.args.size()!=2 || t.args[1]!=literal.dst)continue;
+        result[i-1]=t.op=="+" || t.op=="-" || (t.op=="a64.branch" && t.callee!="&");
+    }
+    return result;
 }
 
 inline Product lower(const Function& source,bool dotprod){
@@ -76,18 +97,39 @@ inline Product lower(const Function& source,bool dotprod){
         if(r)return r;
         frame.get(a,temp,v);return temp;
     };
-    for(const auto& t:f.code){
-        if(t.op=="nop")continue;
+    auto paired=immediate_pairs(f);
+    // Resolve a branch to another unconditional branch without skipping
+    // the liveness analysis of the original loop or deleting any labels.
+    std::map<U,U> redirects;
+    for(std::size_t i=f.code.size();i>1;--i){
+        auto& prev=f.code[i-2];auto& next=f.code[i-1];
+        if(prev.op!="label")continue;
+        if(next.op=="jmp")redirects.emplace(prev.imm,next.imm);
+        if(next.op=="label" && redirects.count(next.imm))
+            redirects.emplace(prev.imm,redirects.at(next.imm));
+    }
+    for(std::size_t i=0;i<f.code.size();++i){
+        auto& t=f.code[i];
+        if(t.op=="nop" || paired[i])continue;
+        bool literal=i>0 && paired[i-1];
+        unsigned imm=literal?unsigned(f.code[i-1].imm):0;
+        auto target=[&]{return labels.at(redirects.count(t.imm)?redirects.at(t.imm):t.imm);};
         if(t.op=="label"){a.bind(labels.at(t.imm));continue;}
-        if(t.op=="jmp"){a.b(labels.at(t.imm));continue;}
-        if(t.op=="jz"){a.cbz(operand(t.args.at(0),9),labels.at(t.imm));continue;}
+        if(t.op=="jmp"){a.b(target());continue;}
+        if(t.op=="jz"){a.cbz(operand(t.args.at(0),9),target());continue;}
         if(t.op=="a64.branch"){
-            unsigned x=operand(t.args[0],9),y=operand(t.args[1],10);
+            unsigned x=operand(t.args[0],9);
             auto& cmp=t.callee;
             unsigned inv=cmp=="=="?1:cmp=="!="?0:cmp==">="?3:cmp=="<"?2:
                          cmp==">"?9:cmp=="<="?8:0;
-            a.put((cmp=="&"?0xea00001fu:0xeb00001fu)|(y<<16)|(x<<5));
-            a.cond(inv,labels.at(t.imm));
+            if(literal && imm==0 && (inv==0 || inv==9)){a.cbz(x,target());continue;}
+            if(literal && imm==0 && (inv==1 || inv==8)){a.cbnz(x,target());continue;}
+            if(literal)a.put(0xf100001fu|(imm<<10)|(x<<5));
+            else{
+                unsigned y=operand(t.args[1],10);
+                a.put((cmp=="&"?0xea00001fu:0xeb00001fu)|(y<<16)|(x<<5));
+            }
+            a.cond(inv,target());
             continue;
         }
         if(t.op=="ret"){
@@ -109,7 +151,14 @@ inline Product lower(const Function& source,bool dotprod){
         }
         unsigned dst=t.dst<0?0:frame.homes.at(t.dst).reg;
         unsigned result=dst?dst:9u;
-        if(t.op=="const")a.imm(result,t.imm);
+        if(literal){
+            unsigned x=operand(t.args[0],9);
+            a.put((t.op=="+"?0x91000000u:0xd1000000u)|(imm<<10)|(x<<5)|result);
+        }else if(t.op.rfind("load",0)==0 || t.op.rfind("store",0)==0){
+            unsigned offset=operand(t.args[0],9);
+            unsigned value=t.op[0]=='l'?result:operand(t.args[1],10);
+            ops::memory(a,t.op,offset,value);
+        }else if(t.op=="const")a.imm(result,t.imm);
         else if(t.op=="mov")frame.get(a,result,t.args.at(0));
         else if(t.op=="a64.madd"){
             unsigned x=operand(t.args[0],9),y=operand(t.args[1],10),z=operand(t.args[2],11);
