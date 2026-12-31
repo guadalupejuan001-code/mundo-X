@@ -1,12 +1,12 @@
-# MX Sistemas 0.1
+# MX Sistemas 0.2
 
 Esta rama incorpora `backend system;` al proyecto Mundo X. Permite escribir funciones con memoria, registros locales, llamadas y control de flujo dinámico. La herramienta genera objetos ELF para Linux x86-64 y ARM64 que pueden enlazarse con C o C++. El compilador de circuitos existente sigue disponible sin cambios.
 
-[Resultados reproducibles](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
+[Pruebas y mediciones 0.2](LAPLACE.md) · [Ejemplos de Laplace](examples/laplace.mx) · [Resultados históricos 0.1](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
 
 ## Primera prueba
 
-Desde la raíz de la rama, en Linux con Bash, Make y G++ con C++17, ejecuta lo siguiente. Para generar código máquina o usar las pruebas nativas se necesita también Clang con LLVM y los dos destinos instalados. Los servidores de prueba usaron Clang 18.
+Desde la raíz de la rama, en Linux con Bash, Make y G++ con C++17, ejecuta lo siguiente. Para generar código máquina o usar las pruebas nativas se necesita también Clang con LLVM y los dos destinos instalados. Las pruebas comparativas requieren también GNU binutils para renombrar los símbolos del objeto de control.
 
 ```bash
 cd mx-system
@@ -17,6 +17,19 @@ make -j2
 ```
 
 La primera orden de ejecución entrega **42**. La máquina pequeña carga 41, suma uno, guarda el byte, lo lee y se detiene. Sus seis códigos de operación sirven para comprobar el lenguaje, sin depender de una ISO. El segundo programa devuelve 13330, que equivale a 0x3412. El tercero calcula 68 719 476 733 bytes con valor cero en un espacio lógico de 64 GiB con tres excepciones.
+
+## Ver qué trabajo elimina MX
+
+```bash
+./mx plan examples/laplace.mx
+./mx run examples/laplace.mx ejemplo --mem=4096
+./mx run examples/laplace.mx energia_delta 0 68719476736 3 30000 5 --sparse --mem=68719476736
+./mx run examples/laplace.mx fijo 7 --budget=32
+```
+
+El primer programa devuelve **36 880**. Después de llenar 4 096 bytes con 3 y cambiar uno a 5, la suma de cuadrados es `4096 × 9 − 9 + 25`. La segunda prueba aplica la misma idea a 64 GiB lógicos. El intérprete devuelve **618 475 290 640** y comunica tres tramos. La última aplica mil millones de veces la transición `x = 3*x + 7` desde 7. Produce **4 525 363 033 753 621 511** con aritmética de 64 bits.
+
+Con `./mx ir examples/laplace.mx --local` se puede observar el producto punto que queda tras una modificación. Con `./mx ir examples/laplace.mx` aparecen las correcciones por byte. La orden `plan` resume las funciones transformadas. Los contadores de aristas, visitas y uniones se refieren a las funciones analizadas para búsquedas o productos punto. El campo `laplace` cuenta los bucles compuestos. Son estadísticas del análisis estático.
 
 ## Escribir una función
 
@@ -63,7 +76,7 @@ Los argumentos se evalúan de izquierda a derecha. Una operación que falla inte
 ./mx xasm ../examples/mx_bell.mx
 ```
 
-`--native` habilita las capacidades de la máquina de compilación solo para el destino local. La opción `--raw` omite el optimizador de MXIR. La generación nativa continúa usando Clang con optimización O3. El controlador permite elegir el ejecutable de Clang mediante `MX_CLANG`.
+`--native` habilita las capacidades de la máquina de compilación solo para el destino local. La opción `--raw` omite el optimizador de MXIR. Con `--local` se conserva el optimizador de MX Sistemas 0.1. Por defecto se habilitan las transformaciones de 0.2. La generación nativa continúa usando Clang con optimización O3. El controlador permite elegir el ejecutable de Clang mediante `MX_CLANG`.
 
 La función exportada recibe un puntero válido a la región de bytes, el tamaño, un puntero separado a un entero de error inicializado en cero y, a continuación, los argumentos MX. Los nombres exportados comienzan por `mx_`. Por ejemplo, desde C se puede llamar al objeto local con este programa.
 
@@ -85,16 +98,16 @@ Guardado como `build/uso.c`, se enlaza con `cc build/uso.c build/vm.o -o build/u
 ## Qué optimiza MX
 
 1. [El analizador](src/parser.hpp) comprueba sintaxis, ámbitos, llamadas y retornos. Construye [MXIR](src/ir.hpp) con registros virtuales, etiquetas y efectos explícitos.
-2. [El optimizador](src/optimizer.hpp) propaga constantes, reutiliza cálculos puros, detecta permutaciones de bits y elimina resultados sin uso. Conserva lecturas y divisiones que podrían fallar.
-3. Para una región conocida, una búsqueda posterior puede resolverse por la regla de fondo. En `limpiar_y_buscar`, el programa llena de ceros un intervalo y busca 255. La escritura permanece visible y se devuelve la longitud directamente. Una modificación intermedia puede invalidar esta deducción.
-4. Si ambos operandos de `dot_i8` son exactamente la región que se acaba de llenar, MX sustituye el producto por `n × v²`, donde v es el byte con signo. Funciona con valores que llegan durante la ejecución. Una escritura intermedia invalida la regla. Compara las funciones `energia` y `excepcion` mediante `./mx ir examples/vm.mx`.
+2. [El compositor](src/composer.hpp) reconoce bucles afines de una variable con contador de paso unitario. Evalúa la ley con Laplace cuando conoce los coeficientes y las vueltas. Puede generar una fórmula directa o composición binaria para entradas dinámicas.
+3. [El optimizador](src/optimizer.hpp) expande llamadas cortas con efectos conocidos, propaga constantes, reutiliza cálculos puros, detecta permutaciones de bits y elimina resultados sin uso. Conserva lecturas y divisiones que podrían fallar.
+4. [El análisis de flujo](src/state_graph.hpp) sigue una región uniforme comprobada a través de bifurcaciones y bucles. Puede sustituir `dot_i8(p,p,n)` por la suma de fondo y ajustes por escritura. Para `find8` examina las posiciones que pudieron cambiar y el primer hueco. Si una ruta pierde la garantía sobre el intervalo, MX mantiene la consulta original. [Detalles y límites](LAPLACE.md).
 5. [El intérprete](src/interpreter.hpp) permite contrastar los estados. [El emisor](src/llvm.hpp) genera LLVM IR y Clang realiza la selección final de instrucciones, la asignación de registros y la escritura del objeto.
 
 ## Límites de esta versión
 
 - La memoria por reglas de [estados.mx](examples/estados.mx) usa un encabezado de 24 bytes y una tabla ordenada de 16 bytes por excepción. El ejemplo con 72 bytes admite tres excepciones y rechaza una cuarta. Esa cifra excluye pila, código y memoria del proceso. La búsqueda usa búsqueda binaria y la inserción puede desplazar la tabla. Reiniciar descarta lógicamente las entradas y no borra de forma segura el búfer antiguo.
-- La consola interpretada admite hasta 64 MiB de memoria con `--mem=N` y un límite de pasos con `--budget=N`. Los errores son 1 por intervalo, 2 por división o resto por cero y 3 por presupuesto del intérprete. El coste en pasos depende de las optimizaciones. El código nativo no aplica ese presupuesto.
-- Hasta 16 parámetros, 32 niveles de llamadas, 128 funciones y 1 024 registros virtuales por función. Las entradas de sistema no combinan circuitos cuánticos y código de sistemas dentro del mismo archivo.
+- En la consola, `--mem=N` establece los bytes lógicos y `--budget=N` limita el trabajo. La memoria densa admite hasta 64 MiB. El modo opcional `--sparse` mantiene hasta 65 536 [tramos](src/sparse.hpp) y admite tamaños de hasta 2⁶⁴−1 bytes lógicos. Los errores son 1 por intervalo, 2 por división o resto por cero, 3 por presupuesto del intérprete y 4 por exceso de tramos. El coste en pasos depende de las optimizaciones. El código nativo no aplica ese presupuesto.
+- Hasta 16 parámetros, 32 niveles de llamadas, 128 funciones y 1 024 registros virtuales por función en la entrada. Las transformaciones globales pueden usar hasta 2 048 registros y 8 192 instrucciones por función. Las entradas de sistema no combinan circuitos cuánticos y código de sistemas dentro del mismo archivo.
 - El compilador está escrito en C++17. Esta rama no sustituye la implementación de la VM de producción. Genera objetos para funciones y sigue necesitando al anfitrión para servicios del sistema.
 
 ## Validación
