@@ -166,7 +166,13 @@ inline U interpret(const Program& p, const std::string& name,
         }
 
         U value = 0;
-        if (op == "mov") value = a;
+        if (op == "uniform_find") value = ((a ^ arg(2)) & 255) ? arg(1) : 0;
+        else if (op == "uniform_dot") {
+            const int byte = int(a & 255);
+            const int x = byte < 128 ? byte : byte - 256;
+            value = U(x*x)*arg(1);
+        }
+        else if (op == "mov") value = a;
         else if (op == "neg") value = U(0) - a;
         else if (op == "~") value = ~a;
         else if (op == "!") value = !a;

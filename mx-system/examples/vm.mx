@@ -40,3 +40,16 @@ fn limpiar_y_buscar(p: u64, n: u64) -> u64 {
 fn puntuar(a: u64, b: u64, n: u64) -> u64 {
     return dot_i8(a, b, n);
 }
+fn fondo_buscar(p: u64, n: u64, fondo: u64, valor: u64) -> u64 {
+    fill8(p,n,fondo);
+    return find8(p,n,valor);
+}
+fn energia(p: u64, n: u64, fondo: u64) -> u64 {
+    fill8(p,n,fondo);
+    return dot_i8(p,p,n);
+}
+fn excepcion(p: u64, n: u64, fondo: u64) -> u64 {
+    fill8(p,n,fondo);
+    store8(p,1);
+    return dot_i8(p,p,n);
+}

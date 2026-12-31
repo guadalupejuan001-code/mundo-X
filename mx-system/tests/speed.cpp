@@ -17,6 +17,8 @@ U c_guardar64(B*,U,U*,U,U);
 U c_buscar(B*,U,U*,U,U,U);
 U c_limpiar_y_buscar(B*,U,U*,U,U);
 U c_regla(B*,U,U*,U,U);
+U c_energia(B*,U,U*,U,U,U);
+U c_energia_regla(B*,U,U*,U,U,U);
 U c_sdot(B*,U,U*,U,U,U);
 U c_puntuar(B*,U,U*,U,U,U);
 }
@@ -73,4 +75,6 @@ int main(){
     compare("find8_4096_miss",c_buscar,mx_buscar,100000,v,U(4096),U(255));
     compare("fill_search_4096",c_limpiar_y_buscar,mx_limpiar_y_buscar,80000,v,U(4096));
     compare("fill_known_4096",c_regla,mx_limpiar_y_buscar,80000,v,U(4096));
+    compare("energy_4096",c_energia,mx_energia,30000,v,U(4096),U(253));
+    compare("energy_known_4096",c_energia_regla,mx_energia,30000,v,U(4096),U(253));
 }

@@ -103,6 +103,18 @@ inline void run(Function& f, Stats& stat) {
                 if((*a&255)==(*b&255)) literal(0); else copy(t.args[1]);
                 ++stat.background;
             } else if(t.args[2]==fill->args[2]){literal(0); ++stat.background;}
+            else {
+                t.op="uniform_find";
+                t.args={fill->args[2],t.args[1],t.args[2]};
+                ++stat.background;
+            }
+        }
+        if(t.op=="dot_i8" && fill && t.args[0]==fill->args[0] &&
+           t.args[1]==fill->args[0] && t.args[2]==fill->args[1]){
+            // Exactly the same validated span, interpreted twice as signed i8.
+            t.op="uniform_dot";
+            t.args={fill->args[2],t.args[2]};
+            ++stat.background;
         }
         if(pure(t.op) || t.op=="/" || t.op=="%"){
             int a=t.args.empty()?-1:t.args[0], b=t.args.size()<2?-1:t.args[1];

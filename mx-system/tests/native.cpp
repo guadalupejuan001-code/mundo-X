@@ -144,6 +144,9 @@ void random_cases(const mx::Program& vm, const mx::Program& machine_ir) {
         compare(vm,"buscar",mx_buscar,b,a,n,v);
         compare(vm,"comparar",mx_comparar,b,a,d,n);
         compare(vm,"limpiar_y_buscar",mx_limpiar_y_buscar,b,a,n);
+        compare(vm,"fondo_buscar",mx_fondo_buscar,b,a,n,v,v+256*(i%3)+(i&1));
+        compare(vm,"energia",mx_energia,b,a,n,v);
+        compare(vm,"excepcion",mx_excepcion,b,a,n,v);
         compare(vm,"mover",mx_mover,b,a,d,n);
         compare(vm,"puntuar",mx_puntuar,b,a,d,n);
         for (U j=0; j<b.size(); j+=2) b[j] %= 7;

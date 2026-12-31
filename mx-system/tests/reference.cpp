@@ -161,6 +161,16 @@ void generated() {
 
 int main() try {
     exact_cases();
+    Test event("fn run(a:u64,n:u64,x:u64,y:u64)->u64 { fill8(a,n,x); let k=find8(a,n,y); return (k<<32) | dot_i8(a,a,n); }");
+    if(event.stats.background!=2) throw std::runtime_error("missing uniform rewrites");
+    for(U x=0; x<256; ++x) {
+        const U q = x<128?x:256-x;
+        event.expect({0,37,x,x+256},Bytes(37),{37*q*q,0,Bytes(37,std::uint8_t(x))});
+        event.expect({0,37,x,x+1},Bytes(37),{(37ULL<<32)+37*q*q,0,Bytes(37,std::uint8_t(x))});
+    }
+    Test writes("fn run(a:u64,n:u64)->u64 { fill8(a,n,0); store8(a,1); return dot_i8(a,a,n); }");
+    writes.expect({0,4},Bytes(4),{1,0,{1,0,0,0}});
+    if(writes.stats.background) throw std::runtime_error("stale uniform rewrite");
     budgets();
     overlap();
     generated();

@@ -72,3 +72,16 @@ u c_sdot(ARGS,u b,u n){
     return total;
 }
 #endif
+
+u c_energia(ARGS,u n,u x){
+    CHECK(p,n);
+    if(n) memset(m+p,(uint8_t)x,n);
+    return c_puntuar(m,size,err,p,p,n);
+}
+
+u c_energia_regla(ARGS,u n,u x){
+    CHECK(p,n);
+    if(n) memset(m+p,(uint8_t)x,n);
+    int32_t v=(int8_t)x;
+    return n*(u)(v*v);
+}

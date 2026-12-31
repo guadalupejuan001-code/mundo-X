@@ -165,7 +165,8 @@ class Emitter {
     }
     void if_bad(const S& condition, const S& trap) {
         const S next = fresh();
-        out << "  br i1 " << condition << ", label %" << trap << ", label %" << next << '\n';
+        out << "  br i1 " << condition << ", label %" << trap << ", label %" << next
+            << ((trap=="range_error" || trap=="division_error") ? ", !prof !0" : "") << '\n';
         terminated = true;
         block(next);
     }
@@ -175,7 +176,8 @@ class Emitter {
         const S past = let("icmp ugt i64 " + offset + ", %size");
         const S space = let("sub i64 %size, " + offset);
         const S too_long = let("icmp ugt i64 " + count + ", " + space);
-        if_bad(let("or i1 " + past + ", " + too_long), "range_error");
+        if_bad(past, "range_error");
+        if_bad(too_long, "range_error");
         return let("getelementptr i8, ptr %mem, i64 " + offset);
     }
     S narrow(const S& x, const S& type) {
@@ -204,6 +206,17 @@ class Emitter {
         if (op=="const") v=std::to_string(ins.imm);
         else if (op=="mov") v=a.at(0);
         else if (op=="size") v="%size";
+        else if (op=="uniform_find") {
+            const S fill=narrow(a.at(0),"i8");
+            const S x=narrow(a.at(2),"i8");
+            const S eq=let("icmp eq i8 "+fill+", "+x);
+            v=let("select i1 "+eq+", i64 0, i64 "+a.at(1));
+        } else if (op=="uniform_dot") {
+            const S b=narrow(a.at(0),"i8");
+            const S x=let("sext i8 "+b+" to i64");
+            const S xx=let("mul i64 "+x+", "+x);
+            v=let("mul i64 "+xx+", "+a.at(1));
+        }
         else if (op=="neg") v=let("sub i64 0, " + a.at(0));
         else if (op=="~") v=let("xor i64 " + a.at(0) + ", -1");
         else if (op=="!") v=widen(let("icmp eq i64 " + a.at(0) + ", 0"), "i1");
@@ -310,6 +323,7 @@ public:
         out << prelude();
         if (neon) out << neon_dot();
         for (const auto& fn : p.funcs) function(fn);
+        out << "!0 = !{!\"branch_weights\", i32 1, i32 10000}\n";
         return out.str();
     }
 };
