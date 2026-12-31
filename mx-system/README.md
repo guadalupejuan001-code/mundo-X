@@ -1,0 +1,107 @@
+# MX Sistemas 0.1
+
+Esta rama incorpora `backend system;` al proyecto Mundo X. Permite escribir funciones con memoria, registros locales, llamadas y control de flujo dinámico. La herramienta genera objetos ELF para Linux x86-64 y ARM64 que pueden enlazarse con C o C++. El compilador de circuitos existente sigue disponible sin cambios.
+
+[Resultados reproducibles](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
+
+## Primera prueba
+
+Desde la raíz de la rama, en Linux con Bash, Make y G++ con C++17, ejecuta lo siguiente. Para generar código máquina o usar las pruebas nativas se necesita también Clang con LLVM y los dos destinos instalados. Los servidores de prueba usaron Clang 18.
+
+```bash
+cd mx-system
+make -j2
+./mx run examples/maquina.mx demo 41
+./mx run examples/vm.mx invertir16 0x1234
+./mx run examples/estados.mx ejemplo --mem=72
+```
+
+La primera orden de ejecución entrega **42**. La máquina pequeña carga 41, suma uno, guarda el byte, lo lee y se detiene. Sus seis códigos de operación sirven para comprobar el lenguaje, sin depender de una ISO. El segundo programa devuelve 13330, que equivale a 0x3412. El tercero calcula 68 719 476 733 bytes con valor cero en un espacio lógico de 64 GiB con tres excepciones.
+
+## Escribir una función
+
+```mx
+backend system;
+
+fn suma(p: u64, n: u64) -> u64 {
+    reg acumulador = 0;
+    var i = 0;
+    while i < n {
+        let valor = load8(p + i);
+        acumulador = acumulador + valor;
+        i = i + 1;
+    }
+    return acumulador;
+}
+```
+
+El llamador entrega la memoria y el tamaño. Las posiciones se cuentan en bytes desde cero. `reg` y `var` son dos formas de declarar un registro virtual mutable. El destino decide qué registros físicos utilizar. Los parámetros y `let` son inmutables. Se admiten llamadas a funciones definidas más adelante, bloques, `if`, `else if`, `else`, `while` y `return`. Cada camino debe devolver un valor. Las llamadas recursivas se rechazan.
+
+| Área | Comportamiento |
+|---|---|
+| Enteros | `u64` sin signo, módulo 2 elevado a 64. Literales decimales, hexadecimales o binarios. |
+| Operadores | `+ - * / %`, `& \| ^ ~`, `<< >>`, `== != < <= > >=`, negación aritmética y `!`. Las comparaciones devuelven 0 o 1. Cero es falso. |
+| Bits | `popcount`, `clz`, `ctz`, `rotl`, `rotr`, `bswap16/32/64`. Desplazamientos y rotaciones usan los seis bits bajos del contador. Para cero, `clz` y `ctz` dan 64. |
+| Memoria | `size()`, `load8/16/32/64(p)` y `store8/16/32/64(p,x)`. Little-endian, incluso en posiciones sin alinear. |
+| Operaciones de bloques | `fill8(p,n,x)`, `copy(destino,origen,n)` admite solapamiento. `find8(p,n,x)` devuelve el índice relativo de la primera coincidencia o n si no existe. |
+| Producto punto | `dot_i8(a,b,n)` interpreta cada byte como INT8 con signo y devuelve la suma módulo 2 elevado a 64. La ruta ARM64 con `--dotprod` requiere un procesador con esa extensión. |
+
+Los argumentos se evalúan de izquierda a derecha. Una operación que falla interrumpe la ejecución antes de sus escrituras. Los cambios de instrucciones anteriores permanecen. Las operaciones de bloques comprueban el intervalo completo. Un intervalo vacío puede comenzar al final de la memoria.
+
+## Generar código nativo
+
+```bash
+./mx check examples/vm.mx
+./mx ir examples/vm.mx --raw
+./mx ir examples/vm.mx
+./mx llvm examples/vm.mx > build/vm.ll
+./mx header examples/vm.mx > build/vm.h
+./mx obj examples/vm.mx build/vm.o
+./mx obj examples/vm.mx build/vm-arm64.o --target=arm64 --dotprod
+./mx asm examples/vm.mx build/vm-arm64.s --target=arm64 --dotprod
+./mx asm examples/vm.mx build/vm-x86.s --target=x86_64
+./mx xasm ../examples/mx_bell.mx
+```
+
+`--native` habilita las capacidades de la máquina de compilación solo para el destino local. La opción `--raw` omite el optimizador de MXIR. La generación nativa continúa usando Clang con optimización O3. El controlador permite elegir el ejecutable de Clang mediante `MX_CLANG`.
+
+La función exportada recibe un puntero válido a la región de bytes, el tamaño, un puntero separado a un entero de error inicializado en cero y, a continuación, los argumentos MX. Los nombres exportados comienzan por `mx_`. Por ejemplo, desde C se puede llamar al objeto local con este programa.
+
+```c
+#include <stdio.h>
+#include "vm.h"
+int main(void) {
+    uint8_t datos[] = {0x12, 0x34, 0x56, 0x78};
+    uint64_t error = 0;
+    uint64_t valor = mx_leer32(datos, sizeof datos, &error, 0);
+    if (error) return 1;
+    printf("%llx\n", (unsigned long long)valor);
+    return 0;
+}
+```
+
+Guardado como `build/uso.c`, se enlaza con `cc build/uso.c build/vm.o -o build/uso`. La salida esperada es `12345678`. El proceso anfitrión debe aportar un búfer válido de la longitud indicada. El objeto puede necesitar las rutinas de memoria de la biblioteca C.
+
+## Qué optimiza MX
+
+1. [El analizador](src/parser.hpp) comprueba sintaxis, ámbitos, llamadas y retornos. Construye [MXIR](src/ir.hpp) con registros virtuales, etiquetas y efectos explícitos.
+2. [El optimizador](src/optimizer.hpp) propaga constantes, reutiliza cálculos puros, detecta permutaciones de bits y elimina resultados sin uso. Conserva lecturas y divisiones que podrían fallar.
+3. Para una región conocida, una búsqueda posterior puede resolverse por la regla de fondo. En `limpiar_y_buscar`, el programa llena de ceros un intervalo y busca 255. La escritura permanece visible y se devuelve la longitud directamente. Una modificación intermedia puede invalidar esta deducción.
+4. Si ambos operandos de `dot_i8` son exactamente la región que se acaba de llenar, MX sustituye el producto por `n × v²`, donde v es el byte con signo. Funciona con valores que llegan durante la ejecución. Una escritura intermedia invalida la regla. Compara las funciones `energia` y `excepcion` mediante `./mx ir examples/vm.mx`.
+5. [El intérprete](src/interpreter.hpp) permite contrastar los estados. [El emisor](src/llvm.hpp) genera LLVM IR y Clang realiza la selección final de instrucciones, la asignación de registros y la escritura del objeto.
+
+## Límites de esta versión
+
+- La memoria por reglas de [estados.mx](examples/estados.mx) usa un encabezado de 24 bytes y una tabla ordenada de 16 bytes por excepción. El ejemplo con 72 bytes admite tres excepciones y rechaza una cuarta. Esa cifra excluye pila, código y memoria del proceso. La búsqueda usa búsqueda binaria y la inserción puede desplazar la tabla. Reiniciar descarta lógicamente las entradas y no borra de forma segura el búfer antiguo.
+- La consola interpretada admite hasta 64 MiB de memoria con `--mem=N` y un límite de pasos con `--budget=N`. Los errores son 1 por intervalo, 2 por división o resto por cero y 3 por presupuesto del intérprete. El coste en pasos depende de las optimizaciones. El código nativo no aplica ese presupuesto.
+- Hasta 16 parámetros, 32 niveles de llamadas, 128 funciones y 1 024 registros virtuales por función. Las entradas de sistema no combinan circuitos cuánticos y código de sistemas dentro del mismo archivo.
+- El compilador está escrito en C++17. Esta rama no sustituye la implementación de la VM de producción. Genera objetos para funciones y sigue necesitando al anfitrión para servicios del sistema.
+
+## Validación
+
+```bash
+make -j2 test
+make bench
+```
+
+El [flujo de integración](../.github/workflows/mx-sistemas.yml) ejecuta los casos de referencia y las comparaciones nativas en ambas arquitecturas. Las pruebas conservan sus semillas y publican las muestras de tiempo de cada ronda.
