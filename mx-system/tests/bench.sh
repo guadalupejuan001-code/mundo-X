@@ -20,3 +20,4 @@ echo "BENCH_CPU $(uname -m) $tune $mode"
 "${CC_MX_BENCH:-clang}" -std=c11 -O3 -fPIC "$tune" -c tests/comparador.c -o build/c-perf.o
 "${CXX:-g++}" -Ibuild -std=c++17 -O3 "${cpp[@]}" tests/speed.cpp build/mx-perf.o build/c-perf.o -o build/speed
 build/speed
+bash tests/frontier.sh bench

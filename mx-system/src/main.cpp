@@ -45,10 +45,10 @@ static void header(const mx::Program& p) {
     std::cout<<"#ifdef __cplusplus\n}\n#endif\n";
 }
 static void help(){
-    std::cout<<"MX sistemas 0.1\n"
-      "  mx check|ir|llvm|header programa.mx [--raw]\n"
-      "  mx run programa.mx funcion [numeros...] [--mem=bytes] [--budget=pasos] [--raw]\n"
-      "  mx obj|asm programa.mx salida [--target=arm64|x86_64|host] [--native|--dotprod] [--raw]\n"
+    std::cout<<"MX sistemas 0.2\n"
+      "  mx check|plan|ir|llvm|header programa.mx [--local|--raw]\n"
+      "  mx run programa.mx funcion [numeros...] [--mem=bytes] [--budget=pasos] [--sparse] [--local|--raw]\n"
+      "  mx obj|asm programa.mx salida [--target=arm64|x86_64|host] [--native|--dotprod] [--local|--raw]\n"
       "  mx xasm circuito.mx\n";
 }
 int main(int argc,char** argv) try {
@@ -58,7 +58,7 @@ int main(int argc,char** argv) try {
         std::cout<<mundo_x::compile_mx_file(path).xasm;
         return 0;
     }
-    bool raw=false,dot=false;
+    bool raw=false,dot=false,local=false,sparse=false;
     U mem=65536,budget=10000000;
     std::vector<U> args;
     auto num=[](string s){if(s.empty()) throw std::runtime_error("falta valor numérico"); return mx::frontend::number({s,1,1});};
@@ -66,6 +66,8 @@ int main(int argc,char** argv) try {
     for(int i=mode=="run"?4:3;i<argc;i++){
         string s=argv[i];
         if(s=="--raw") raw=true;
+        else if(s=="--local") local=true;
+        else if(s=="--sparse" && mode=="run") sparse=true;
         else if(s=="--dotprod" && mode=="llvm") dot=true;
         else if(mode!="run") throw std::runtime_error("opción inesperada: "+s);
         else if(s.rfind("--mem=",0)==0) mem=num(s.substr(6));
@@ -74,8 +76,18 @@ int main(int argc,char** argv) try {
     }
     auto p=mx::parse(source(path));
     mx::opt::Stats stats;
-    if(!raw) stats=mx::optimize(p);
-    if(mode=="ir") {
+    if(raw && local) throw std::runtime_error("elige --raw o --local");
+    if(!raw) stats=mx::optimize(p,!local);
+    if(mode=="plan"){
+        const auto& g=stats.graph;
+        std::cout<<"modo="<<(raw?"raw":local?"local":"global")
+                 <<" fondo_local="<<stats.background
+                 <<" aristas="<<g.edges<<" uniones="<<g.joins<<" visitas="<<g.visits
+                 <<" expandidas="<<g.inlined<<" laplace="<<g.loops
+                 <<" dot="<<g.reductions<<" find="<<g.searches<<" sitios="<<g.sites
+                 <<" sin_reducir="<<g.fallback<<" limite="<<g.budget<<"\n";
+        for(auto& s:g.notes)std::cout<<s<<"\n";
+    } else if(mode=="ir") {
         ir(p);
         std::cerr<<"constantes="<<stats.constants<<" reutilizadas="<<stats.reuse
                  <<" permutaciones="<<stats.permutations<<" fondo="<<stats.background
@@ -84,10 +96,16 @@ int main(int argc,char** argv) try {
     else if(mode=="header") header(p);
     else if(mode=="check") std::cout<<"OK funciones="<<p.funcs.size()<<"\n";
     else if(mode=="run"){
-        if(mem>64*1024*1024) throw std::runtime_error("máximo de memoria de la consola: 64 MiB");
-        std::vector<std::uint8_t> bytes(mem,0);
-        U err=0;
-        U v=mx::interpret(p,argv[3],args,bytes,err,budget);
+        U err=0,v=0;
+        if(sparse){
+            mx::SparseMemory bytes(mem);
+            v=mx::interpret_sparse(p,argv[3],args,bytes,err,budget);
+            std::cerr<<"tramos="<<bytes.runs()<<" bytes_logicos="<<bytes.size()<<"\n";
+        } else {
+            if(mem>64*1024*1024) throw std::runtime_error("máximo denso de 64 MiB, usa --sparse");
+            std::vector<std::uint8_t> bytes(mem,0);
+            v=mx::interpret(p,argv[3],args,bytes,err,budget);
+        }
         if(err){std::cerr<<"MX trap="<<err<<"\n";return 3;}
         std::cout<<v<<"\n";
     } else {help();return 2;}

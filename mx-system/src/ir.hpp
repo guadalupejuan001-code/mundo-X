@@ -32,7 +32,7 @@ struct Program {
 // find8(start,count,byte) -> relative index, count on miss. Low 8 bits.
 // fill8(start,count,byte) like memset, copy(dst,src,count) like memmove.
 // dot_i8(a,b,count) -> signed byte dot sum with wrapping u64 addition.
-// Optimizer only, after a matching checked fill and before any write:
+// Optimizer only, on proven uniform regions or single-byte contributions:
 // uniform_find(byte,n,needle) and uniform_dot(byte,n) over that same span.
 // No result (dst=-1) for store*,fill8,copy,label,jmp,jz,ret,nop.
 // label (imm), jmp (imm), jz(cond) branches to imm on zero, ret(x).

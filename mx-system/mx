@@ -18,7 +18,7 @@ while (( $# )); do
     --target=arm64|--target=x86_64|--target=host) target=${1#*=} ;;
     --native) tune=1 ;;
     --dotprod) dot=1; opts+=(--dotprod) ;;
-    --raw) opts+=(--raw) ;;
+    --raw|--local) opts+=("$1") ;;
     *) echo "Opción no válida $1" >&2; exit 2 ;;
   esac
   shift

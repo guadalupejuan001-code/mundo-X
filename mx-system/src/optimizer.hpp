@@ -1,5 +1,7 @@
 #pragma once
 #include "ir.hpp"
+#include "composer.hpp"
+#include "state_graph.hpp"
 #include <algorithm>
 #include <array>
 #include <map>
@@ -68,7 +70,7 @@ inline Bits reversed(Bits b, int n) {
     for(int i=0;i<64;i++) result.at[i]=i<n ? b.at[(n-8-(i/8)*8)+(i%8)] : -1;
     return result;
 }
-struct Stats { unsigned constants=0, reuse=0, permutations=0, background=0, dead=0; };
+struct Stats { unsigned constants=0, reuse=0, permutations=0, background=0, dead=0; state::Report graph; };
 
 inline void run(Function& f, Stats& stat) {
     std::vector<int> defs(f.regs);
@@ -192,9 +194,22 @@ inline void run(Function& f, Stats& stat) {
     f.code.erase(std::remove_if(f.code.begin(),f.code.end(),[](const Inst& t){return t.op=="nop";}),f.code.end());
 }
 } // namespace opt
-inline opt::Stats optimize(Program& p) {
+inline opt::Stats optimize(Program& p, bool global=true) {
     opt::Stats s;
-    for(auto& f:p.funcs) opt::run(f,s);
+    if(!global){
+        for(auto& f:p.funcs) opt::run(f,s);
+        return s;
+    }
+    const Program original=p;
+    state::Calls calls(original);
+    for(auto& f:p.funcs){
+        unsigned count=laplace::compose(f);
+        s.graph.loops+=count;
+        if(count) s.graph.notes.push_back(f.name+" laplace="+std::to_string(count));
+        calls.expose(f,s.graph);
+        opt::run(f,s);
+        state::apply(f,calls,s.graph);
+    }
     return s;
 }
 } // namespace mx

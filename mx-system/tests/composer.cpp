@@ -1,0 +1,142 @@
+#include "composer.hpp"
+#include "parser.hpp"
+#include "interpreter.hpp"
+#include "optimizer.hpp"
+#include <iostream>
+#include <random>
+#include <stdexcept>
+
+using mx::U;
+using mx::Program;
+
+static void check(bool condition, const std::string& msg) {
+    if (!condition) throw std::runtime_error("Laplace: " + msg);
+}
+
+static Program parse(const std::string& body) {
+    return mx::parse("backend system; fn run(n:u64,s:u64,m:u64,k:u64)->u64 {" +
+                     body + "} fn twice(x:u64)->u64 { return x*2; }");
+}
+
+static Program composed(Program p, unsigned expected=1) {
+    auto& f=p.funcs[0];
+    check(mx::laplace::compose(f)==expected,"número de bucles");
+    check(mx::laplace::compose(f)==0,"segunda pasada");
+    return p;
+}
+
+static U run(const Program& p, const std::vector<U>& args, U budget=100000, U expected_err=0) {
+    U err=0;
+    std::vector<std::uint8_t> mem(16);
+    const U result=mx::interpret(p,"run",args,mem,err,budget);
+    check(err==expected_err,"error de ejecución " + std::to_string(err));
+    return result;
+}
+
+static void straight(const Program& p) {
+    for (const auto& t:p.funcs[0].code) check(t.op!="jmp","queda una vuelta");
+}
+
+int main() {
+    constexpr U max=~U(0);
+    std::mt19937_64 rng(29017);
+    const auto raw=parse("var i=0; var x=s; while i<n { x=x*m+k; i=i+1; } return x;");
+    const auto fast=composed(raw);
+    auto opt=fast;
+    mx::optimize(opt);
+
+    // Contrastar el bucle original, su composición y la optimización posterior.
+    for (unsigned rep=0; rep<1000; ++rep) {
+        const U n=rng()%251, s=rng(), m=rng(), k=rng();
+        const std::vector<U> args{n,s,m,k};
+        U x=s;
+        for (U i=0; i<n; ++i) x=x*m+k;
+        check(run(raw,args)==x && run(fast,args,2000)==x && run(opt,args,2000)==x,
+              "recurrencia dinámica");
+    }
+    const Program* variants[]={&fast,&opt};
+    for (const auto* p:variants) {
+        check(run(*p,{max,9,1,31},2000)==9+max*31,"contador u64 máximo");
+        check(run(*p,{max,9,0,31},2000)==31,"mapa constante");
+        check(run(*p,{max,9,max,31},2000)==22,"involución impar");
+        check(run(*p,{max-1,9,max,31},2000)==9,"involución par");
+        check(run(*p,{max,9,2,31},2000)==U(0)-31,"punto fijo");
+        check(run(*p,{0,max,0,31},2000)==max,"estado inicial");
+    }
+
+    // Las potencias con coeficientes conocidos se resuelven al compilar.
+    const auto known=composed(parse("var i=0; var x=s; while i<18446744073709551615 {"
+                                    "x=2*x+7; i=i+1; } return x;"));
+    straight(known);
+    check(run(known,{0,51,0,0},64)==U(0)-7,"potencia en compilación");
+    const auto literal=parse("let a=3; var i=7; var x=s; while i<103 {"
+                             "x=x*a+7; i=i+1; } return x+i;");
+    const auto evaluated=composed(literal);
+    straight(evaluated);
+    for (unsigned i=0; i<48; i++) {
+        const std::vector<U> args{0,rng(),0,0};
+        check(run(literal,args)==run(evaluated,args,64),"potencia literal");
+    }
+    const auto sum=composed(parse("var i=0; var x=s; while n>i { x=k+x; i=1+i; } return x;"));
+    straight(sum);
+    check(run(sum,{max,53,0,29},64)==53+max*29,"traslación");
+    const auto replace=composed(parse("var i=n; var x=s; while i { x=k; i=i-1; } return x;"));
+    straight(replace);
+    check(run(replace,{0,7,3,4},64)==7 && run(replace,{max,7,3,4},64)==4,"reemplazo");
+
+    unsigned comparisons=0;
+    const std::pair<unsigned,std::string> cases[]={
+        {1,"var i=n; var x=s; while i!=0 { x=x*m+k; i=i-1; } return x+i;"},
+        {1,"var i=n; var x=s; while i>17 { i=i-1; x=k-m*x; } return x+i;"},
+        {1,"var i=n; var x=s; while 8<i { x=x+x; x=x*m-k; i=i-1; } return x-i;"},
+        {1,"var i=9; var x=s; while i<n { let t=x+k; x=-t*m+x; i=i+1; } return x+i;"},
+        {1,"var i=0; var x=s; while i<n { let y=x; x=k; x=x+y*m; i=i+1; } return x+i;"},
+        {1,"var i=7; if m { i=22; } var x=s; while i<19 { x=x*3+7; i=i+1; } return x-i;"},
+        {2,"var i=0; var x=s; while i<n { x=x*3+k; i=i+1; } "
+           "while i { x=x*m+1; i=i-1; } return x+i;"}
+    };
+    for (const auto& [hits,body]:cases) {
+        const auto before=parse(body);
+        const auto p=composed(before,hits);
+        auto after=p;
+        mx::optimize(after);
+        for (unsigned rep=0; rep<128; ++rep) {
+            const std::vector<U> args{rep,rng(),rep%2?rng():0,rng()};
+            const auto expected=run(before,args);
+            check(run(p,args)==expected && run(after,args)==expected,body);
+            ++comparisons;
+        }
+    }
+
+    // Conservar estados intermedios observables, excepciones y variantes sin prueba.
+    for (const std::string body:{
+        "x=x+i;", "x=x*x;", "x=x/0;", "x=x%k;", "x=twice(x);", "x=load8(i);",
+        "x=x+1; store8(i,x);", "if x { x=x+1; }", "x=x+1; i=i+1;",
+        "x=x+1; last=x;", "x=x+1; last=last-1;", "x=x+1; let t=i;"
+    }) {
+        composed(parse("var x=s; var i=0; var last=n; while i<last {" + body +
+                       " i=i+1; } return x+last;"),0);
+    }
+    for (const std::string body:{
+        "while i<=n { x=x+1; i=i+1; }", "while i<n { x=x+1; i=i-1; }",
+        "while i<n { x=x+1; i=i+2; }", "while i<x { x=x+1; i=i+1; }",
+        "while i<load8(n) { x=x+1; i=i+1; }", "while i!=n { x=x+1; i=i+1; }"
+    }) composed(parse("var i=0; var x=s;" + body + "return x;"),0);
+    const auto trap=composed(parse("var i=0; var x=s; while i<n { x=x/k; i=i+1; } return x;"),0);
+    check(run(trap,{0,29,3,0})==29 && run(trap,{1,29,3,0},100,2)==0,"división por cero");
+    const auto observe=composed(parse("var i=0; var x=s; while i<n { x=x+k; store8(i,x); i=i+1; }"
+                                      "return load8(1);"),0);
+    check(run(observe,{8,11,3,7})==25 && run(observe,{17,11,3,7},500,1)==0,"memoria");
+
+    // Sin espacio para nuevos registros o instrucciones se conserva el original.
+    auto full=raw;
+    full.funcs[0].regs=1024;
+    auto& code=full.funcs[0].code;
+    const auto original=code.size();
+    check(!mx::laplace::compose(full.funcs[0]) && code.size()==original,"tope de registros");
+    full.funcs[0].regs=raw.funcs[0].regs;
+    code.insert(code.begin(),4096-original,mx::Inst{"nop",-1,{},0,{},1});
+    check(!mx::laplace::compose(full.funcs[0]) && code.size()==4096,"tope de instrucciones");
+    check(run(full,{2,1,3,2})==17,"ejecución sin transformación");
+    std::cout<<"MX_COMPOSER_PASS differential="<<(1000+48+comparisons)<<"\n";
+}

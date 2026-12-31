@@ -46,3 +46,20 @@ for f in examples/estados tests/arith; do
     "${CXX:-g++}" -O2 -std=c++17 -Isrc -Ibuild "tests/$name.cpp" "build/$name.o" -o "build/$name"
     "build/$name"
 done
+src=examples/laplace.mx
+./mx plan "$src" | tee build/graph.plan
+grep -q 'laplace=2 dot=4 find=1 sitios=7' build/graph.plan
+./mx ir "$src" --local >build/local.mxir
+./mx ir "$src" >build/global.mxir
+test "$(grep -c ' = dot_i8 ' build/local.mxir)" = 4
+if grep -Eq ' = (dot_i8|find8) ' build/global.mxir; then exit 1; fi
+if sed -n '/^fn fijo/,/^fn observable/p' build/global.mxir | grep -q ' jmp '; then exit 1; fi
+sed -n '/^fn observable/,$p' build/global.mxir | grep -q ' jmp '
+test "$(./mx run "$src" ejemplo --mem=4096)" = 36880
+test "$(./mx run "$src" ejemplo --mem=4096 --sparse)" = 36880
+test "$(./mx run "$src" fijo 7 --budget=32)" = 4525363033753621511
+if ./mx run "$src" fijo 7 --local --budget=32 >build/o 2>build/err; then exit 1; fi
+grep -q 'trap=3' build/err
+test "$(./mx run "$src" energia_delta 0 68719476736 3 30000 5 --sparse --mem=68719476736 --budget=128 2>build/run.stats)" = 618475290640
+grep -q 'tramos=3 bytes_logicos=68719476736' build/run.stats
+bash tests/frontier.sh

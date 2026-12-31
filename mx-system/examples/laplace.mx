@@ -1,0 +1,83 @@
+backend system;
+
+# Una excepción cambia el término 3² por 5².
+fn ejemplo() -> u64 {
+    fill8(0,4096,3);
+    store8(2048,5);
+    return dot_i8(0,0,4096);
+}
+
+fn energia_delta(p:u64,n:u64,fondo:u64,i:u64,x:u64) -> u64 {
+    fill8(p,n,fondo);
+    store8(p+i,x);
+    return dot_i8(p,p,n);
+}
+
+fn editar(p:u64,x:u64) -> u64 {
+    store8(p,x);
+    return 0;
+}
+
+# Siempre se leen los valores finales de las excepciones.
+fn excepciones(p:u64,n:u64,i:u64,j:u64,x:u64,b:u64) -> u64 {
+    fill8(p,n,3);
+    store16(p+i,x);
+    if x & 1 {
+        let ignorado = editar(p+j,5);
+    }
+    return find8(p,n,b);
+}
+
+fn bifurca(p:u64,n:u64,i:u64,x:u64,b:u64) -> u64 {
+    if b {
+        fill8(p,n,128);
+        store8(p+i,x);
+    } else {
+        fill8(p,n,255);
+    }
+    store16(p,x+1);
+    return dot_i8(p,p,n);
+}
+
+# Se mantienen las escrituras y se actualiza la suma por diferencias.
+fn iteradas(p:u64,n:u64,k:u64) -> u64 {
+    fill8(p,n,3);
+    var i=0;
+    while i<k {
+        store8(p+(i & 7),i+5);
+        i=i+1;
+    }
+    return dot_i8(p,p,n);
+}
+
+fn salto(n:u64,s:u64,m:u64,b:u64) -> u64 {
+    var i=0;
+    var x=s;
+    while i<n {
+        x=x*m+b;
+        i=i+1;
+    }
+    return x;
+}
+
+fn fijo(s:u64) -> u64 {
+    var i=0;
+    var x=s;
+    while i<1000000000 {
+        x=x*3+7;
+        i=i+1;
+    }
+    return x;
+}
+
+# Estas escrituras son visibles desde fuera de la función.
+fn observable(n:u64,s:u64) -> u64 {
+    var i=0;
+    var x=s;
+    while i<n {
+        x=x*3+7;
+        store8(i,x);
+        i=i+1;
+    }
+    return x;
+}

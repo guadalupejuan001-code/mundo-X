@@ -1,5 +1,7 @@
 #pragma once
 #include "ir.hpp"
+#include "sparse.hpp"
+#include <type_traits>
 #include <cstddef>
 #include <stdexcept>
 #include <unordered_map>
@@ -7,12 +9,14 @@
 
 namespace mx {
 
-// Reference execution of MXIR. Charge one step per instruction and one extra
-// per element in a bulk operation, including the full requested find8 span.
-// Fuel is shared by all calls. Error 3 is specific to this interpreter.
-inline U interpret(const Program& p, const std::string& name,
-                   const std::vector<U>& args, std::vector<std::uint8_t>& mem,
-                   U& err, U budget = 10000000) {
+// Both modes share control flow, call frames and all scalar semantics.
+// Dense mode charges one extra step per byte of the requested bulk span.
+// Sparse mode charges run events instead. Both share fuel across calls.
+namespace execution {
+template<class Memory>
+inline U run(const Program& p, const std::string& name, const std::vector<U>& args,
+             Memory& mem, U& err, U budget) {
+    constexpr bool sparse = std::is_same_v<Memory, SparseMemory>;
     err = 0;
     const auto trap = [&](U code) -> U { err = code; return 0; };
     const auto range = [&](U start, U count) {
@@ -129,6 +133,8 @@ inline U interpret(const Program& p, const std::string& name,
                 for (unsigned i = 0; i < bytes; ++i)
                     value |= U(mem[a + i]) << (8 * i);
                 reg(ins.dst) = value;
+            } else if constexpr (sparse) {
+                if (U e = mem.store(a,bytes,arg(1),budget)) return trap(e);
             } else {
                 const U value = arg(1);
                 for (unsigned i = 0; i < bytes; ++i)
@@ -141,26 +147,35 @@ inline U interpret(const Program& p, const std::string& name,
             const bool two = op == "copy" || op == "dot_i8";
             const U n = two ? c : b;
             if (!range(a, n) || (two && !range(b, n))) return trap(1);
-            if (n > budget) return trap(3);
-            budget -= n;
-            if (op == "find8") {
-                U i = 0;
-                while (i < n && mem[a + i] != std::uint8_t(c)) ++i;
-                reg(ins.dst) = i;
-            } else if (op == "fill8") {
-                for (U i = 0; i < n; ++i) mem[a + i] = std::uint8_t(c);
-            } else if (op == "copy") {
-                if (a > b) {
-                    for (U i = n; i > 0; --i) mem[a + i - 1] = mem[b + i - 1];
-                } else {
-                    for (U i = 0; i < n; ++i) mem[a + i] = mem[b + i];
-                }
+            if constexpr (sparse) {
+                U e;
+                if (op=="find8") e=mem.find(a,n,std::uint8_t(c),budget,reg(ins.dst));
+                else if (op=="fill8") e=mem.fill(a,n,std::uint8_t(c),budget);
+                else if (op=="copy") e=mem.copy(a,b,n,budget);
+                else e=mem.dot(a,b,n,budget,reg(ins.dst));
+                if (e) return trap(e);
             } else {
-                const auto signed_byte = [](int x) { return x < 128 ? x : x - 256; };
-                U sum = 0;
-                for (U i = 0; i < n; ++i)
-                    sum += U(signed_byte(mem[a + i]) * signed_byte(mem[b + i]));
-                reg(ins.dst) = sum;
+                if (n > budget) return trap(3);
+                budget -= n;
+                if (op == "find8") {
+                    U i = 0;
+                    while (i < n && mem[a + i] != std::uint8_t(c)) ++i;
+                    reg(ins.dst) = i;
+                } else if (op == "fill8") {
+                    for (U i = 0; i < n; ++i) mem[a + i] = std::uint8_t(c);
+                } else if (op == "copy") {
+                    if (a > b) {
+                        for (U i = n; i > 0; --i) mem[a + i - 1] = mem[b + i - 1];
+                    } else {
+                        for (U i = 0; i < n; ++i) mem[a + i] = mem[b + i];
+                    }
+                } else {
+                    const auto signed_byte = [](int x) { return x < 128 ? x : x - 256; };
+                    U sum = 0;
+                    for (U i = 0; i < n; ++i)
+                        sum += U(signed_byte(mem[a + i]) * signed_byte(mem[b + i]));
+                    reg(ins.dst) = sum;
+                }
             }
             continue;
         }
@@ -212,5 +227,18 @@ inline U interpret(const Program& p, const std::string& name,
         reg(ins.dst) = value;
     }
     throw std::runtime_error("MXIR: empty call stack");
+}
+} // namespace execution
+
+inline U interpret(const Program& p, const std::string& name,
+                   const std::vector<U>& args, std::vector<std::uint8_t>& mem,
+                   U& err, U budget = 10000000) {
+    return execution::run(p,name,args,mem,err,budget);
+}
+
+inline U interpret_sparse(const Program& p, const std::string& name,
+                          const std::vector<U>& args, SparseMemory& mem,
+                          U& err, U budget = 10000000) {
+    return execution::run(p,name,args,mem,err,budget);
 }
 } // namespace mx
