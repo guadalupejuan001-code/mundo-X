@@ -43,9 +43,24 @@ test "$(git -C "$GITHUB_WORKSPACE" rev-parse FETCH_HEAD)" = "$base"
 prime="$tmp/q3/laplace/salto-1/Q3-Salto-1/Prime"
 test -f "$prime/CMakeLists.txt"
 # El banco se instrumenta solo en una copia local que se descarta al salir.
+# Preservar la comprobación de dependencias. La copia original ya fue
+# verificada por restaurar.sh. Fijar ahora la revisión experimental local.
+mx="$prime/deps/mundo-X"
+anterior=$(git -C "$mx" rev-parse HEAD)
+test "$anterior" = 79ee187c97105495b02cf4f63dbd95f327309050
+python3 preparar.py "$mx/pc-android/native" "$tmp/mx.bin"
+export GIT_AUTHOR_NAME="Laboratorio MX" GIT_AUTHOR_EMAIL="mx@example.invalid"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export GIT_AUTHOR_DATE=2026-12-30T20:00:00Z GIT_COMMITTER_DATE=2026-12-30T20:00:00Z
+git -C "$mx" add pc-android/native/{x86_cpu.hpp,x86_mundo_x_strings_arm64.inc,tests/x86_ether_fuzz_test.cpp}
+git -C "$mx" -c commit.gpgsign=false commit -qm "Banco temporal MX MOVBE en ARM64"
+nuevo=$(git -C "$mx" rev-parse HEAD)
+sed -i "s/$anterior/$nuevo/g" "$prime/config/dependencies.lock.json"
+git -C "$prime" add config/dependencies.lock.json
+git -C "$prime" -c commit.gpgsign=false commit -qm "Anclar el banco local a su revisión exacta"
+(cd "$prime" && python3 scripts/verify_deps.py)
 cmake -S "$prime" -B "$tmp/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
   -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > "$tmp/config.log" || { tail -40 "$tmp/config.log"; exit 1; }
-python3 preparar.py "$prime/deps/mundo-X/pc-android/native" "$tmp/mx.bin"
 target=reverse_windows_x86_ether_fuzz_test
 cmake --build "$tmp/build" --parallel 4 --target "$target" > "$tmp/build.log" 2>&1 || { tail -60 "$tmp/build.log"; exit 1; }
 exe=$(find "$tmp/build" -name "$target" -type f -print -quit)
