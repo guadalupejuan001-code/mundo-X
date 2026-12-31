@@ -1,5 +1,6 @@
 // Both objects have the same public C ABI and are compiled separately, without LTO.
 #include "arm64.h"
+#include "maquina.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -19,7 +20,7 @@ CONTROL(desde16); CONTROL(desde32); CONTROL(desde64);
 CONTROL(hacia16); CONTROL(hacia32); CONTROL(hacia64);
 CONTROL(arit); CONTROL(fijo); CONTROL(salto); CONTROL(energia);
 CONTROL(punto); CONTROL(buscar); CONTROL(mover); CONTROL(ruta);
-CONTROL(suma_larga); CONTROL(cadena);
+CONTROL(suma_larga); CONTROL(cadena); CONTROL(demo);
 #undef CONTROL
 }
 namespace {
@@ -72,6 +73,46 @@ void words(unsigned width,Load a,Load b,Store c,Store d){
         check("hacia",c,d,input,after,0,fail,p,val);
         movbe+=2;
     }
+}
+
+void regions_and_vm(){
+    // Put a second hit at the end to distinguish earliest and latest matches.
+    for(U i=0;i<=256;++i){
+        Bytes b(260,9);
+        b[0]=b[1+i]=b[257]=255;
+        CHECK(buscar,b,b,i,0,1,257,511);
+    }
+    // Overlaps crossing a vector, cache-line or multi-block boundary, with
+    // all 16 alignments for each copied length and both directions.
+    Bytes block(700);
+    std::mt19937_64 rng(seed+1);
+    for(auto& v:block)v=B(rng());
+    for(U n:{129,143,159,191,192,255,256,511})
+        for(U i=0;i<16;i++)
+            for(U delta:{1,7,15,16,31,32,63,64,127})
+                for(bool back:{false,true}){
+                    U dst=i+(back?delta:0),src=i+(back?0:delta);
+                    Bytes expected=block;
+                    std::memmove(expected.data()+dst,expected.data()+src,n);
+                    CHECK(mover,block,expected,n,0,dst,src,n);
+                }
+    U sum=0;
+    for(U n=0;n<=129;n++){
+        if(n)sum+=U(signed_byte(block[n-1])*signed_byte(block[257+n-1]));
+        CHECK(punto,block,block,sum,0,0,257,n);
+    }
+    // demo installs 10 bytes of code, then loads, adds, stores, reloads
+    // and halts. A failed 16-bit store never writes half of its operand.
+    auto demo=[](U n,U x){
+        Bytes b(n,0xa5),expected=b;
+        const Bytes code{1,B(x),2,1,3,24,4,24,0,0};
+        const U installed=std::min<U>(10,n<2?n:n&~U(1));
+        std::copy_n(code.begin(),installed,expected.begin());
+        if(n>=25)expected[24]=B(x+1);
+        CHECK(demo,b,expected,n<25?0:B(x+1),n<25, x);
+    };
+    for(U i=0;i<256;i++)demo(25,i);
+    for(U n=0;n<25;n++)demo(n,0x12345678);
 }
 
 void correctness(){
@@ -145,7 +186,8 @@ void correctness(){
     CHECK(punto,tail,tail,0,1,0,0,~U(0));
     CHECK(mover,tail,tail,0,1,0,~U(0),2);
     CHECK(buscar,tail,tail,0,1,~U(0),1,5);
-    std::printf("MX04_PASS mode=%s seed=%llu pairs=%u movbe=%u range=%u divzero=%u max_dot=1048577\n",
+    regions_and_vm();
+    std::printf("MX04_PASS mode=%s seed=%llu pairs=%u movbe=%u range=%u divzero=%u max_dot=1048577 mini_vm=281 find_positions=257 overlap=2304 mixed_dot=130\n",
                 mode,(unsigned long long)seed,cases,movbe,range_errors,div_errors);
 }
 
@@ -219,6 +261,7 @@ void performance(){
     RUN("find_miss_4096",buscar,[](auto f,B* p,U n,U* e,U i){return f(p,n,e,i&31,4096,255);},4096);
     RUN("copy_4096",mover,[](auto f,B* p,U n,U* e,U i){return f(p,n,e,16384,i&31,4096);},4096);
     RUN("call",ruta,[](auto f,B* p,U n,U* e,U i){return f(p,n,e,4+(i&31),7,i);},500000);
+    RUN("mini_vm",demo,[](auto f,B* p,U n,U* e,U i){return f(p,n,e,i);},200000);
 #undef RUN
 }
 } // namespace

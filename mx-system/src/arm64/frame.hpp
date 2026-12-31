@@ -5,7 +5,7 @@
 #include <numeric>
 
 namespace mx::a64 {
-// X0..X2 carry the memory ABI. X9..X17 are scratch. X18 is reserved.
+// X0..X2 carry the memory ABI. X9..X14 are scratch. X18 is reserved.
 // Only leaf functions may keep virtual values in X3..X8 across operations.
 // Non-leaves use callee-saved registers and a 16-byte aligned outgoing area.
 struct Frame {
@@ -13,7 +13,7 @@ struct Frame {
     std::vector<Home> homes;
     std::vector<unsigned> saved;
     unsigned outgoing=0,frame=0;
-    bool calls=false,context=false;
+    bool calls=false;
     explicit Frame(const Function& f):homes(f.regs) {
         const int n=int(f.code.size());
         std::vector<int> start(f.regs,n),last(f.regs,-1),order(f.regs);
@@ -30,9 +30,6 @@ struct Frame {
                 calls=true;
                 if(t.args.size()>5)outgoing=std::max(outgoing,unsigned(t.args.size()-5));
             }
-            if(t.op=="size" || t.op=="call" || t.op=="/" || t.op=="%" ||
-               t.op=="dot_i8" || t.op=="copy" || t.op=="find8" || t.op=="fill8" ||
-               t.op.rfind("load",0)==0 || t.op.rfind("store",0)==0)context=true;
             for(int r:t.args)touch(r,i);
             if(t.dst>=0)touch(t.dst,i);
         }
@@ -40,7 +37,7 @@ struct Frame {
         // the next iteration even if its last textual use is early in the loop.
         for(int i=0;i<n;i++){
             const auto& t=f.code[i];
-            if(t.op!="jmp" && t.op!="jz")continue;
+            if(t.op!="jmp" && t.op!="jz" && t.op!="a64.branch")continue;
             auto head=labels.at(t.imm);
             if(head>=i)continue;
             for(int v=0;v<f.regs;++v)
@@ -52,8 +49,11 @@ struct Frame {
         busy.fill(-1);
         std::vector<unsigned> allowed;
         if(!calls)for(unsigned r=3;r<=8;r++)allowed.push_back(r);
-        if(context)saved={19,20,21};
-        for(unsigned r=context?22:19;r<=28;r++)allowed.push_back(r);
+        // X9..X14 are operation scratch registers. X15..X17 are only
+        // safe across local code without BL or linker-generated veneers.
+        if(!calls)for(unsigned r=15;r<=17;r++)allowed.push_back(r);
+        if(calls)saved={19,20,21};
+        for(unsigned r=calls?22:19;r<=28;r++)allowed.push_back(r);
         unsigned slots=outgoing;
         for(int v:order){
             if(last[v]<0)continue;
@@ -78,7 +78,18 @@ struct Frame {
         auto h=homes.at(v);
         if(h.reg)a.mov(h.reg,reg);else stack(a,false,reg,h.slot);
     }
+    void preserve(Code& a,bool load)const{
+        for(unsigned j=0;j<saved.size();){
+            unsigned top=frame/8-1-j;
+            if(j+1<saved.size() && top<=64){
+                a.put((load?0xa94003e0u:0xa90003e0u)|((top-1)<<15)|
+                      (saved[j]<<10)|saved[j+1]);
+                j+=2;
+            }else stack(a,load,saved[j++],top);
+        }
+    }
     void prologue(Code& a,int params)const{
+        a.context_base=calls?19:0;
         if(calls){
             a.put(0xa9bf7bfdu); // stp x29,x30,[sp,#-16]!
             a.put(0x910003fdu); // mov x29,sp
@@ -90,8 +101,8 @@ struct Frame {
             left-=4096;
         }
         if(left)a.put(0xd10003ffu|(left<<10));
-        for(unsigned j=0;j<saved.size();++j)stack(a,false,saved[j],frame/8-1-j);
-        if(context)for(unsigned i=0;i<3;++i)a.mov(19+i,i);
+        preserve(a,false);
+        if(calls)for(unsigned i=0;i<3;++i)a.mov(19+i,i);
         for(int i=0;i<params;i++){
             if(i<5)set(a,i,unsigned(i+3));
             else{
@@ -101,7 +112,7 @@ struct Frame {
         }
     }
     void epilogue(Code& a)const{
-        for(unsigned j=0;j<saved.size();++j)stack(a,true,saved[j],frame/8-1-j);
+        preserve(a,true);
         if(frame%4096)a.put(0x910003ffu|((frame%4096)<<10));
         if(frame>=4096)a.put(0x914003ffu|((frame/4096)<<10));
         if(calls)a.put(0xa8c17bfdu); // ldp x29,x30,[sp],#16

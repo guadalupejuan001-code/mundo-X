@@ -19,10 +19,52 @@ inline Word binary(const std::string& op){
     return 0;
 }
 
-inline Product lower(const Function& f,bool dotprod){
-    auto pattern=patterns::match(f);
-    if(pattern.bytes)return {patterns::movbe(f,pattern),Route::movbe};
-    if(auto simple=patterns::affine(f))return {std::move(*simple),Route::affine};
+// Join single-use values within a basic block. Nothing is moved past
+// another operation, a branch target, an effect or a potential trap.
+inline Function combine(const Function& src){
+    std::vector<int> defs(src.regs),uses(src.regs);
+    for(int i=0;i<src.params;++i)defs[i]=1;
+    for(auto& t:src.code){
+        if(t.dst>=0)++defs[t.dst];
+        for(int i:t.args)++uses[i];
+    }
+    Function f{src.name,src.params,src.regs,{}};
+    for(std::size_t i=0;i<src.code.size();i++){
+        auto t=src.code[i];
+        auto disposable=[&]{
+            return t.dst>=0 && defs[t.dst]==1 && uses[t.dst]==1 && i+1<src.code.size();
+        };
+        if(disposable() && t.op=="*"){
+            const auto& next=src.code[i+1];
+            if(next.op=="+" && (next.args[0]==t.dst || next.args[1]==t.dst)){
+                t.op="a64.madd";
+                t.args.push_back(next.args[next.args[0]==t.dst?1:0]);
+                t.dst=next.dst;++i;
+            }
+        }
+        if(disposable()){
+            const auto& next=src.code[i+1];
+            if(next.op=="mov" && next.args[0]==t.dst && next.dst!=t.dst &&
+               (binary(t.op) || t.op=="a64.madd" || t.op=="const" || t.op=="mov")){
+                t.dst=next.dst;++i;
+            }else if(next.op=="jz" && next.args[0]==t.dst){
+                if(t.op=="==" || t.op=="!=" || t.op==">=" || t.op=="<" ||
+                   t.op==">" || t.op=="<=" || t.op=="&"){
+                    t.callee=t.op;t.op="a64.branch";t.dst=-1;t.imm=next.imm;
+                    ++i;
+                }
+            }
+        }
+        f.code.push_back(std::move(t));
+    }
+    return f;
+}
+
+inline Product lower(const Function& source,bool dotprod){
+    auto pattern=patterns::match(source);
+    if(pattern.bytes)return {patterns::movbe(source,pattern),Route::movbe};
+    if(auto simple=patterns::affine(source))return {std::move(*simple),Route::affine};
+    const auto f=combine(source);
     Code a("mx_"+f.name);
     Frame frame(f);
     std::map<U,int> labels;
@@ -39,6 +81,15 @@ inline Product lower(const Function& f,bool dotprod){
         if(t.op=="label"){a.bind(labels.at(t.imm));continue;}
         if(t.op=="jmp"){a.b(labels.at(t.imm));continue;}
         if(t.op=="jz"){a.cbz(operand(t.args.at(0),9),labels.at(t.imm));continue;}
+        if(t.op=="a64.branch"){
+            unsigned x=operand(t.args[0],9),y=operand(t.args[1],10);
+            auto& cmp=t.callee;
+            unsigned inv=cmp=="=="?1:cmp=="!="?0:cmp==">="?3:cmp=="<"?2:
+                         cmp==">"?9:cmp=="<="?8:0;
+            a.put((cmp=="&"?0xea00001fu:0xeb00001fu)|(y<<16)|(x<<5));
+            a.cond(inv,labels.at(t.imm));
+            continue;
+        }
         if(t.op=="ret"){
             frame.get(a,0,t.args.at(0));
             if(&t!=&f.code.back())a.b(done);
@@ -60,7 +111,10 @@ inline Product lower(const Function& f,bool dotprod){
         unsigned result=dst?dst:9u;
         if(t.op=="const")a.imm(result,t.imm);
         else if(t.op=="mov")frame.get(a,result,t.args.at(0));
-        else if(auto op=binary(t.op)){
+        else if(t.op=="a64.madd"){
+            unsigned x=operand(t.args[0],9),y=operand(t.args[1],10),z=operand(t.args[2],11);
+            a.put(0x9b000000u|(y<<16)|(z<<10)|(x<<5)|result);
+        }else if(auto op=binary(t.op)){
             unsigned x=operand(t.args.at(0),9);
             unsigned y=operand(t.args.at(1),10);
             a.put(op|(y<<16)|(x<<5)|result);
@@ -77,7 +131,7 @@ inline Product lower(const Function& f,bool dotprod){
     for(auto fault:{a.range_error,a.division_error})if(a.used(fault)){
         a.bind(fault);
         a.imm(9,fault==a.range_error?1:2);
-        a.put(0xf90002a9u); // str x9,[x21]
+        a.put(0xf9000009u|((a.context_base+2)<<5)); // str x9,[err]
         a.b(propagate);
     }
     if(a.used(propagate)){

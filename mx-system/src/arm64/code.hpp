@@ -34,6 +34,7 @@ class Code {
     }
 public:
     int range_error,division_error;
+    unsigned context_base=19; // X0 for leaves, X19 if preserved across calls
     explicit Code(std::string name):symbol{std::move(name),{},{}},
         range_error(label()),division_error(label()){}
     void put(Word instruction){symbol.words.push_back(instruction);}

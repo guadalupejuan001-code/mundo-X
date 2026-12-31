@@ -11,6 +11,7 @@ dir=build/arm64
 src=examples/arm64.mx
 mkdir -p "$dir"
 ./mx header "$src" >"$dir/arm64.h"
+./mx header examples/maquina.mx >"$dir/maquina.h"
 "${CXX:-g++}" -std=c++17 -O3 -fno-lto -Wall -Wextra -Wpedantic -I"$dir" -c tests/direct.cpp -o "$dir/harness.o"
 
 # Follow both edges of each conditional jump. A successful MOVBE path
@@ -83,9 +84,14 @@ run_pair(){
             grep -Eq '[[:space:]]sdot[[:space:]]' "$d/$obj.s"
         done
     fi
-    nm -g --defined-only "$d/llvm.o" | awk '$3 ~ /^mx_/ {print $3, "llvm_"substr($3,4)}' > "$d/names"
-    objcopy --redefine-syms="$d/names" "$d/llvm.o" "$d/reference.o"
-    "${CXX:-g++}" -fno-lto "$dir/harness.o" "$d/mx.o" "$d/reference.o" -o "$d/compare"
+    MX_CLANG=/bin/false ./mx obj examples/maquina.mx "$d/vm-mx.o" --backend=mx --target=arm64 --trace "$@"
+    ./mx obj examples/maquina.mx "$d/vm-llvm.o" --backend=llvm --whole --target=arm64 --trace "$@"
+    for prefix in "" vm-; do
+        nm -g --defined-only "$d/${prefix}llvm.o" | awk '$3 ~ /^mx_/ {print $3, "llvm_"substr($3,4)}' > "$d/names"
+        objcopy --redefine-syms="$d/names" "$d/${prefix}llvm.o" "$d/${prefix}reference.o"
+    done
+    "${CXX:-g++}" -fno-lto "$dir/harness.o" "$d/mx.o" "$d/reference.o" \
+        "$d/vm-mx.o" "$d/vm-reference.o" -o "$d/compare"
     "$d/compare" "$mode" "$action"
 }
 
