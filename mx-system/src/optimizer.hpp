@@ -194,22 +194,34 @@ inline void run(Function& f, Stats& stat) {
     f.code.erase(std::remove_if(f.code.begin(),f.code.end(),[](const Inst& t){return t.op=="nop";}),f.code.end());
 }
 } // namespace opt
+// Per-function transformations consult the immutable, validated module.
+// Separate statistics allow independent workers and deterministic reduction.
+inline opt::Stats optimize_one(Function& f,const state::Calls& calls,bool global) {
+    opt::Stats s;
+    if(global){
+        unsigned count=laplace::compose(f);
+        s.graph.loops=count;
+        if(count)s.graph.notes.push_back(f.name+" laplace="+std::to_string(count));
+        calls.expose(f,s.graph);
+    }
+    opt::run(f,s);
+    if(global)state::apply(f,calls,s.graph);
+    return s;
+}
+inline void merge_stats(opt::Stats& a,const opt::Stats& b){
+    a.constants+=b.constants;a.reuse+=b.reuse;a.permutations+=b.permutations;
+    a.background+=b.background;a.dead+=b.dead;
+    auto& x=a.graph;const auto& y=b.graph;
+    x.edges+=y.edges;x.visits+=y.visits;x.joins+=y.joins;x.inlined+=y.inlined;
+    x.reductions+=y.reductions;x.searches+=y.searches;x.sites+=y.sites;
+    x.fallback+=y.fallback;x.budget+=y.budget;x.loops+=y.loops;
+    x.notes.insert(x.notes.end(),y.notes.begin(),y.notes.end());
+}
 inline opt::Stats optimize(Program& p, bool global=true) {
     opt::Stats s;
-    if(!global){
-        for(auto& f:p.funcs) opt::run(f,s);
-        return s;
-    }
     const Program original=p;
     state::Calls calls(original);
-    for(auto& f:p.funcs){
-        unsigned count=laplace::compose(f);
-        s.graph.loops+=count;
-        if(count) s.graph.notes.push_back(f.name+" laplace="+std::to_string(count));
-        calls.expose(f,s.graph);
-        opt::run(f,s);
-        state::apply(f,calls,s.graph);
-    }
+    for(auto& f:p.funcs)merge_stats(s,optimize_one(f,calls,global));
     return s;
 }
 } // namespace mx

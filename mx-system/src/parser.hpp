@@ -7,6 +7,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -27,12 +28,12 @@ inline bool letter(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
 
-inline std::vector<Token> tokenize(const std::string& src) {
+inline std::vector<Token> tokenize(std::string_view src, unsigned line=1, unsigned col=1,
+                                   std::size_t* header_end=nullptr) {
     if (src.size() > 1024 * 1024) error({"", 1, 1}, "fuente de más de 1 MiB");
     std::vector<Token> out;
     std::size_t i = 0;
-    unsigned line = 1, col = 1;
-    while (i < src.size()) {
+    while (i < src.size() && (!header_end || out.size()<3)) {
         const char c = src[i];
         if (c == '\n' || c == '\r') {
             ++i;
@@ -54,15 +55,16 @@ inline std::vector<Token> tokenize(const std::string& src) {
         } else {
             const auto pair = src.substr(i, 2);
             if (pair == "&&" || pair == "||")
-                error({"", line, col}, "operador no disponible '" + pair + "'");
+                error({"", line, col}, "operador no disponible '" + std::string(pair) + "'");
             if (pair == "->" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" ||
                 pair == "<<" || pair == ">>") i += 2;
-            else if (std::string("(){}:;,=+-*/%<>!~&|^").find(c) != std::string::npos) ++i;
+            else if (std::string_view("(){}:;,=+-*/%<>!~&|^").find(c) != std::string::npos) ++i;
             else error({"", line, col}, "carácter no válido");
         }
-        out.push_back({src.substr(start, i - start), line, col});
+        out.push_back({std::string(src.substr(start, i - start)), line, col});
         col += static_cast<unsigned>(i - start);
     }
+    if(header_end) *header_end=i;
     out.push_back({"", line, col});
     return out;
 }
@@ -120,9 +122,11 @@ inline int precedence(const std::string& op) {
 
 // Descenso recursivo. Las llamadas se comprueban al terminar el módulo para
 // que la declaración de una función pueda aparecer después de su primer uso.
+struct Call { Token name; int arity; };
+struct Unit { Function fn; std::vector<Call> calls; std::size_t tokens; };
+
 class Parser {
     struct Local { int reg; bool writable; };
-    struct Call { Token name; int arity; };
     const std::vector<Token> tokens;
     std::size_t pos = 0;
     Program program;
@@ -357,7 +361,22 @@ class Parser {
     }
 
 public:
-    explicit Parser(const std::string& src) : tokens(tokenize(src)) {}
+    explicit Parser(std::string_view src, unsigned line=1, unsigned column=1)
+        : tokens(tokenize(src,line,column)) {}
+
+    // Parse a complete, independent function. Errors retain file coordinates.
+    // Successful units keep relative positions, so they can move between edits.
+    Unit parse_unit() {
+        const auto line=here().line, column=here().column;
+        function();
+        if(!here().text.empty()) error(here(), "se esperaba el fin de la función");
+        for(auto& t:fn().code) t.line-=int(line-1);
+        for(auto& c:calls.front()){
+            if(c.name.line==line) c.name.column-=column-1;
+            c.name.line-=line-1;
+        }
+        return {std::move(fn()),std::move(calls.front()),tokens.size()-1};
+    }
     Program parse() {
         expect("backend");
         expect("system");

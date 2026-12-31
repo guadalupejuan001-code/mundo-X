@@ -1,6 +1,7 @@
 #pragma once
 #include "ir.hpp"
 #include <sstream>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -11,7 +12,7 @@ namespace llvm_detail {
 
 // Los intrínsecos conservan la semántica al cambiar de arquitectura.
 // Una llamada a memchr de longitud cero se evita incluso si mem == nullptr.
-inline const char* prelude() {
+inline const char* declarations() {
     return R"IR(declare i16 @llvm.bswap.i16(i16)
 declare i32 @llvm.bswap.i32(i32)
 declare i64 @llvm.bswap.i64(i64)
@@ -24,7 +25,10 @@ declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
 declare ptr @memchr(ptr, i32, i64)
 
-define internal i64 @mx.find(ptr %start, i64 %n, i64 %v) {
+)IR";
+}
+inline const char* find_helper(){
+    return R"IR(define internal i64 @mx.find(ptr %start, i64 %n, i64 %v) {
 entry:
   %empty = icmp eq i64 %n, 0
   br i1 %empty, label %zero, label %scan
@@ -45,7 +49,10 @@ scan:
 ; En 65536 productos de int8 la suma absoluta tiene cota 2^30.
 ; El bucle interior permite reducción SIMD en i32. Cada bloque se
 ; extiende con signo a i64 antes de acumular módulo 2^64.
-define internal i64 @mx.dot(ptr %a, ptr %b, i64 %n) {
+)IR";
+}
+inline const char* dot_helper(){
+    return R"IR(define internal i64 @mx.dot(ptr %a, ptr %b, i64 %n) {
 entry:
   %empty = icmp eq i64 %n, 0
   br i1 %empty, label %zero, label %chunk
@@ -318,19 +325,58 @@ propagate:
 )IR";
     }
 public:
-    S run(const Program& p, bool neon) {
+    // One emitter owns one output buffer and one namespace of register names.
+    S body(const Function& fn,bool neon) {
         dotprod=neon;
-        out << prelude();
-        if (neon) out << neon_dot();
-        for (const auto& fn : p.funcs) function(fn);
-        out << "!0 = !{!\"branch_weights\", i32 1, i32 10000}\n";
+        function(fn);
         return out.str();
     }
 };
 
+inline std::string helpers(bool find,bool dot,bool neon){
+    std::string result=declarations();
+    if(find)result+=find_helper();
+    if(dot){
+        result+=dot_helper();
+        if(neon)result+=neon_dot();
+    }
+    return result;
+}
+inline const char* weights(){return "!0 = !{!\"branch_weights\", i32 1, i32 10000}\n";}
+
+// Separate objects only need the ABI of their external callees. Never copy
+// another function's implementation into a shard during assembly.
+inline std::string shard(const Function& fn,const std::string& body,bool neon){
+    bool find=false,dot=false;
+    std::map<std::string,std::size_t> imports;
+    for(auto& t:fn.code){
+        find|=t.op=="find8";dot|=t.op=="dot_i8";
+        if(t.op=="call")imports[t.callee]=t.args.size();
+    }
+    std::string out=helpers(find,dot,neon);
+    for(auto& dep:imports){
+        out+="declare i64 @mx_"+dep.first+"(ptr, i64, ptr";
+        for(std::size_t j=0;j<dep.second;++j)out+=", i64";
+        out+=")\n";
+    }
+    return out+body+weights();
+}
+inline std::string assemble(const Program& p,const std::vector<std::string>& bodies,bool neon){
+    bool find=false,dot=false;
+    for(auto& f:p.funcs)for(auto& t:f.code){
+        find|=t.op=="find8";dot|=t.op=="dot_i8";
+    }
+    auto out=helpers(find,dot,neon);
+    for(const auto& fragment:bodies)out+=fragment;
+    out+=weights();
+    return out;
+}
 } // namespace llvm_detail
 
+// Sequential reference for clients of the original header API.
 inline std::string emit_llvm(const Program& p, bool dotprod = false) {
-    return llvm_detail::Emitter{}.run(p, dotprod);
+    std::vector<std::string> bodies;
+    for(const auto& f:p.funcs)bodies.push_back(llvm_detail::Emitter{}.body(f,dotprod));
+    return llvm_detail::assemble(p,bodies,dotprod);
 }
 } // namespace mx

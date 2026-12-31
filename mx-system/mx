@@ -5,27 +5,39 @@ compiler="$root/build/mxc"
 if [[ ! -x "$compiler" ]] || ! make --no-print-directory -s -q -C "$root" build/mxc; then
     make --no-print-directory -s -C "$root" all >&2
 fi
+cache="--cache=$root/build/cache"
 case "${1:-}" in
   asm|obj) ;;
+  run|plan|check|llvm|header|ir)
+    if (( $# >= 2 )) && [[ $1 != run || $# -ge 3 ]]; then
+        for opt in "$@"; do
+            case "$opt" in --cache=*|--no-cache) exec "$compiler" "$@" ;; esac
+        done
+        exec "$compiler" "$@" "$cache"
+    fi
+    exec "$compiler" "$@" ;;
   *) exec "$compiler" "$@" ;;
 esac
 if (( $# < 3 )); then "$compiler" --help; exit 2; fi
 kind=$1; src=$2; dst=$3; shift 3
-if [[ "$dst" == -* || "$src" -ef "$dst" ]]; then echo 'Ruta de salida no válida' >&2; exit 2; fi
+if [[ "$dst" == -* || "$src" -ef "$dst" || -d "$dst" ]]; then echo 'Ruta de salida no válida' >&2; exit 2; fi
 target=host; flags=(); opts=(); dot=0; tune=0
+split=auto; native_opts=()
 while (( $# )); do
   case "$1" in
     --target=arm64|--target=x86_64|--target=host) target=${1#*=} ;;
     --native) tune=1 ;;
     --dotprod) dot=1; opts+=(--dotprod) ;;
-    --raw|--local) opts+=("$1") ;;
+    --split|--whole)
+        if [[ $kind != obj || $split != auto ]]; then echo 'Selecciona --split o --whole solo con obj' >&2; exit 2; fi
+        split=${1#--} ;;
+    --trace|--jobs=*) opts+=("$1"); native_opts+=("$1") ;;
+    --no-cache|--cache=*) cache=$1 ;;
+    --raw|--local|--entry=*) opts+=("$1") ;;
     *) echo "Opción no válida $1" >&2; exit 2 ;;
   esac
   shift
 done
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-"$compiler" llvm "$src" "${opts[@]}" > "$tmp/module.ll"
 if (( tune )); then
   if [[ "$target" != host || "$dot" == 1 ]]; then echo 'Usa --native solo con host y sin --dotprod' >&2; exit 2; fi
   if [[ $(uname -m) == aarch64 ]]; then flags+=(-mcpu=native); else flags+=(-march=native); fi
@@ -38,6 +50,15 @@ case "$target" in
   arm64) flags+=(--target=aarch64-linux-gnu) ;;
   x86_64) flags+=(--target=x86_64-linux-gnu) ;;
 esac
-if [[ $kind == obj ]]; then flags+=(-c); else flags+=(-S); fi
-"${MX_CLANG:-clang}" -x ir -O3 -fPIC -Wno-override-module "${flags[@]}" "$tmp/module.ll" -o "$tmp/out"
-mv -T -- "$tmp/out" "$dst"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if [[ $kind == obj && ( $split == split || ( $split == auto && $target == host ) ) ]]; then
+    "$compiler" llvm "$src" "${opts[@]}" "$cache" --parts="$tmp/parts"
+    if [[ $cache != --no-cache ]]; then native_opts+=("$cache"); fi
+    python3 "$root/native.py" --input="$tmp/parts" --output="$dst" "${native_opts[@]}" -- "${flags[@]}"
+else
+    "$compiler" llvm "$src" "${opts[@]}" "$cache" > "$tmp/module.ll"
+    if [[ $kind == obj ]]; then flags+=(-c); else flags+=(-S); fi
+    "${MX_CLANG:-clang}" -x ir -O3 -fPIC -Wno-override-module "${flags[@]}" "$tmp/module.ll" -o "$tmp/out"
+    mv -T -- "$tmp/out" "$dst"
+fi

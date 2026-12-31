@@ -1,7 +1,7 @@
 #include "parser.hpp"
 #include "interpreter.hpp"
 #include "llvm.hpp"
-#include "optimizer.hpp"
+#include "pipeline.hpp"
 #include "mundo_x/mxlang.hpp"
 #include <fstream>
 #include <iostream>
@@ -45,10 +45,13 @@ static void header(const mx::Program& p) {
     std::cout<<"#ifdef __cplusplus\n}\n#endif\n";
 }
 static void help(){
-    std::cout<<"MX sistemas 0.2\n"
+    std::cout<<"MX sistemas 0.3\n"
       "  mx check|plan|ir|llvm|header programa.mx [--local|--raw]\n"
       "  mx run programa.mx funcion [numeros...] [--mem=bytes] [--budget=pasos] [--sparse] [--local|--raw]\n"
       "  mx obj|asm programa.mx salida [--target=arm64|x86_64|host] [--native|--dotprod] [--local|--raw]\n"
+      "  mx obj acepta --split o --whole\n"
+      "  Opciones de sistemas: --jobs=1..32 --cache=DIR|--no-cache --trace\n"
+      "  Selección para ir, plan, header, llvm, obj y asm: --entry=funcion\n"
       "  mx xasm circuito.mx\n";
 }
 int main(int argc,char** argv) try {
@@ -58,29 +61,44 @@ int main(int argc,char** argv) try {
         std::cout<<mundo_x::compile_mx_file(path).xasm;
         return 0;
     }
-    bool raw=false,dot=false,local=false,sparse=false;
+    mx::pipeline::Options opt;
+    bool sparse=false;
+    if(mode=="run" && argc>=4)opt.entry=argv[3];
     U mem=65536,budget=10000000;
     std::vector<U> args;
     auto num=[](string s){if(s.empty()) throw std::runtime_error("falta valor numérico"); return mx::frontend::number({s,1,1});};
     if(mode=="run" && argc<4) throw std::runtime_error("falta la función");
     for(int i=mode=="run"?4:3;i<argc;i++){
         string s=argv[i];
-        if(s=="--raw") raw=true;
-        else if(s=="--local") local=true;
+        if(s=="--raw") opt.raw=true;
+        else if(s=="--local") opt.local=true;
+        else if(s=="--trace") opt.trace=true;
+        else if(s.rfind("--jobs=",0)==0){
+            auto value=num(s.substr(7));
+            if(value<1 || value>32)throw std::runtime_error("se admiten de 1 a 32 trabajadores");
+            opt.jobs=unsigned(value);
+        }else if(s.rfind("--cache=",0)==0 && s.size()>8) opt.cache_dir=s.substr(8);
+        else if(s=="--no-cache") opt.cache_dir.clear();
+        else if(s.rfind("--parts=",0)==0 && mode=="llvm" && s.size()>8)opt.parts=s.substr(8);
+        else if(s.rfind("--entry=",0)==0 && mode!="run" && mode!="check" && s.size()>8)opt.entry=s.substr(8);
         else if(s=="--sparse" && mode=="run") sparse=true;
-        else if(s=="--dotprod" && mode=="llvm") dot=true;
+        else if(s=="--dotprod" && mode=="llvm") opt.dot=true;
         else if(mode!="run") throw std::runtime_error("opción inesperada: "+s);
         else if(s.rfind("--mem=",0)==0) mem=num(s.substr(6));
         else if(s.rfind("--budget=",0)==0) budget=num(s.substr(9));
         else args.push_back(num(s));
     }
-    auto p=mx::parse(source(path));
-    mx::opt::Stats stats;
-    if(raw && local) throw std::runtime_error("elige --raw o --local");
-    if(!raw) stats=mx::optimize(p,!local);
+    if(opt.raw && opt.local) throw std::runtime_error("elige --raw o --local");
+    if(mode!="check" && mode!="header" && mode!="llvm" && mode!="ir" && mode!="plan" && mode!="run"){
+        help();return 2;
+    }
+    auto compilation=mx::pipeline::build(source(path),opt,mode);
+    const auto& p=compilation.program;
+    const auto& stats=compilation.stats;
+    if(opt.trace)compilation.trace.print(std::cerr,opt);
     if(mode=="plan"){
         const auto& g=stats.graph;
-        std::cout<<"modo="<<(raw?"raw":local?"local":"global")
+        std::cout<<"modo="<<(opt.raw?"raw":opt.local?"local":"global")
                  <<" fondo_local="<<stats.background
                  <<" aristas="<<g.edges<<" uniones="<<g.joins<<" visitas="<<g.visits
                  <<" expandidas="<<g.inlined<<" laplace="<<g.loops
@@ -92,7 +110,7 @@ int main(int argc,char** argv) try {
         std::cerr<<"constantes="<<stats.constants<<" reutilizadas="<<stats.reuse
                  <<" permutaciones="<<stats.permutations<<" fondo="<<stats.background
                  <<" eliminadas="<<stats.dead<<"\n";
-    } else if(mode=="llvm") std::cout<<mx::emit_llvm(p,dot);
+    } else if(mode=="llvm") std::cout<<compilation.llvm;
     else if(mode=="header") header(p);
     else if(mode=="check") std::cout<<"OK funciones="<<p.funcs.size()<<"\n";
     else if(mode=="run"){

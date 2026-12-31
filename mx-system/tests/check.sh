@@ -63,3 +63,42 @@ grep -q 'trap=3' build/err
 test "$(./mx run "$src" energia_delta 0 68719476736 3 30000 5 --sparse --mem=68719476736 --budget=128 2>build/run.stats)" = 618475290640
 grep -q 'tramos=3 bytes_logicos=68719476736' build/run.stats
 bash tests/frontier.sh
+# Edited leaf changes transitive write effects. Verify the actual ELF, not just IR.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp examples/regiones.mx "$work/cambio.mx"
+cat >"$work/caller.cpp" <<'CPP'
+#include <cstdint>
+#include <cstdlib>
+using U=std::uint64_t;
+extern "C" U mx_energia(std::uint8_t*,U,U*,U);
+int main(int,char** argv){
+    std::uint8_t mem[16]={};
+    U err=0;
+    auto expected=std::strtoull(argv[1],nullptr,10);
+    if(mx_energia(mem,16,&err,5)!=expected || err)return 1;
+    if(mem[0]!=(expected==144?3:5))return 2;
+    for(int i=1;i<16;++i)if(mem[i]!=3)return 3;
+}
+CPP
+for step in cold warm edited;do
+    expected=144
+    if [[ $step == edited ]];then
+        sed -i 's/# store8/store8/' "$work/cambio.mx"
+        expected=160
+    fi
+    ./mx obj "$work/cambio.mx" "$work/m.o" --cache="$work/cache" --jobs=4 --trace 2>"$work/log" || { cat "$work/log"; exit 1; }
+    cat "$work/log"
+    case $step in
+        cold) grep -q 'compiled=5 reused=0' "$work/log" ;;
+        warm) grep -q 'compiled=0 reused=5' "$work/log" ;;
+        edited)
+            grep -q 'parsed=1 read_hits=4 optimized=3 opt_hits=2' "$work/log"
+            grep -q 'compiled=3 reused=2' "$work/log" ;;
+    esac
+    "${CXX:-g++}" "$work/caller.cpp" "$work/m.o" -o "$work/example"
+    "$work/example" "$expected"
+done
+./mx obj "$work/cambio.mx" "$work/sub.o" --entry=avance --cache="$work/cache" --trace
+test "$(nm -g --defined-only "$work/sub.o" | awk '{print $3}')" = mx_avance
+echo 'MX_REGIONS_PASS cold=5 warm=0 edit=3 parsed=1 isolated=2 original=144 edited=160 entry=1'

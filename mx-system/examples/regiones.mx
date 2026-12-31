@@ -1,0 +1,33 @@
+backend system;
+
+# La regla de fondo de energia depende de si actualizar escribe en memoria.
+fn energia(x:u64) -> u64 {
+    fill8(0,16,3);
+    pasar(x);
+    return dot_i8(0,0,16);
+}
+
+fn pasar(x:u64) -> u64 {
+    return actualizar(x);
+}
+
+fn actualizar(x:u64) -> u64 {
+    # Prueba a activar la escritura en una copia de este programa.
+    # store8(0,x);
+    return x;
+}
+
+# Estas dos funciones son independientes de energia.
+fn invertir(x:u64) -> u64 {
+    return bswap32(x);
+}
+
+fn avance(n:u64,s:u64) -> u64 {
+    var i=0;
+    var x=s;
+    while i<n {
+        x=3*x+7;
+        i=i+1;
+    }
+    return x;
+}
