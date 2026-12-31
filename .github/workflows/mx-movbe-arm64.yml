@@ -1,0 +1,25 @@
+name: MX MOVBE • ARM64
+on:
+  push:
+    branches: ['experimento/mx-movbe-arm64-01']
+    paths:
+      - '.github/workflows/mx-movbe-arm64.yml'
+      - 'experiments/mx-movbe/**'
+      - '!experiments/mx-movbe/*.md'
+permissions:
+  contents: read
+jobs:
+  medir:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Dependencias del banco de la VM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers
+      - name: Comparar MX con el emisor en la misma CPU ARM64
+        working-directory: experiments/mx-movbe
+        run: bash ejecutar.sh

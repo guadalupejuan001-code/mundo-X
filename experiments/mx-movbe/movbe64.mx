@@ -1,0 +1,15 @@
+# Invertir el orden de 8 bytes sin cambiar el orden de sus bits.
+backend compact;
+qubits 64;
+
+circuit intercambio(a: qubit, b: qubit) {
+    cx(a, b);
+    cx(b, a);
+    cx(a, b);
+}
+
+repeat 4 as byte {
+    repeat 8 as i {
+        intercambio(q[byte*8+i], q[(7-byte)*8+i]);
+    }
+}

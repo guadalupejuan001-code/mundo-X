@@ -1,0 +1,14 @@
+# Intercambio de dos bytes. Se usan bits de entrada clasicos.
+# El programa de prueba carga el valor inicial tras declarar el registro.
+backend compact;
+qubits 16;
+
+circuit intercambio(a: qubit, b: qubit) {
+    cx(a, b);
+    cx(b, a);
+    cx(a, b);
+}
+
+repeat 8 as i {
+    intercambio(q[i], q[i+8]);
+}
