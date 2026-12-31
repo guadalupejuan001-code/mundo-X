@@ -1,0 +1,42 @@
+backend system;
+
+# Las entradas son valores reales del llamador. El compilador reconoce la
+# permutación sin depender del nombre de la función.
+fn invertir16(x: u64) -> u64 {
+    return ((x & 255) << 8) | ((x >> 8) & 255);
+}
+
+fn leer16(p: u64, previo: u64) -> u64 {
+    return (previo & 0xffffffffffff0000) | invertir16(load16(p));
+}
+fn leer32(p: u64) -> u64 {
+    return bswap32(load32(p));
+}
+fn guardar64(p: u64, dato: u64) -> u64 {
+    store64(p, bswap64(dato));
+    return 0;
+}
+fn buscar(p: u64, n: u64, x: u64) -> u64 {
+    return find8(p, n, x);
+}
+fn comparar(a: u64, b: u64, n: u64) -> u64 {
+    var i = 0;
+    while i < n {
+        if load8(a+i) != load8(b+i) { return i; }
+        i = i+1;
+    }
+    return n;
+}
+fn mover(destino: u64, fuente: u64, n: u64) -> u64 {
+    copy(destino, fuente, n);
+    return n;
+}
+fn limpiar_y_buscar(p: u64, n: u64) -> u64 {
+    fill8(p, n, 0);
+    # Tras llenar este intervalo, el primer byte 255 está ausente.
+    # MX debe mantener el llenado y su control de límites.
+    return find8(p, n, 255);
+}
+fn puntuar(a: u64, b: u64, n: u64) -> u64 {
+    return dot_i8(a, b, n);
+}

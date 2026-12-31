@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")" && pwd)
+compiler="$root/build/mxc"
+if [[ ! -x "$compiler" ]]; then make --no-print-directory -s -C "$root" all >&2; fi
+case "${1:-}" in
+  asm|obj) ;;
+  *) exec "$compiler" "$@" ;;
+esac
+if (( $# < 3 )); then "$compiler" --help; exit 2; fi
+kind=$1; src=$2; dst=$3; shift 3
+if [[ "$dst" == -* || "$src" -ef "$dst" ]]; then echo 'Ruta de salida no válida' >&2; exit 2; fi
+target=host; flags=(); opts=(); dot=0; tune=0
+while (( $# )); do
+  case "$1" in
+    --target=arm64|--target=x86_64|--target=host) target=${1#*=} ;;
+    --native) tune=1 ;;
+    --dotprod) dot=1; opts+=(--dotprod) ;;
+    --raw) opts+=(--raw) ;;
+    *) echo "Opción no válida $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+"$compiler" llvm "$src" "${opts[@]}" > "$tmp/module.ll"
+if (( tune )); then
+  if [[ "$target" != host || "$dot" == 1 ]]; then echo 'Usa --native solo con host y sin --dotprod' >&2; exit 2; fi
+  if [[ $(uname -m) == aarch64 ]]; then flags+=(-mcpu=native); else flags+=(-march=native); fi
+fi
+if (( dot )); then
+  if [[ "$target" == x86_64 || ( "$target" == host && $(uname -m) != aarch64 ) ]]; then echo 'SDOT requiere ARM64' >&2; exit 2; fi
+  flags+=(-march=armv8.2-a+dotprod)
+fi
+case "$target" in
+  arm64) flags+=(--target=aarch64-linux-gnu) ;;
+  x86_64) flags+=(--target=x86_64-linux-gnu) ;;
+esac
+if [[ $kind == obj ]]; then flags+=(-c); else flags+=(-S); fi
+"${MX_CLANG:-clang}" -x ir -O3 -fPIC -Wno-override-module "${flags[@]}" "$tmp/module.ll" -o "$tmp/out"
+mv -T -- "$tmp/out" "$dst"

@@ -1,0 +1,34 @@
+name: MX sistemas - nativo y referencia
+on:
+  push:
+    branches: ['experimento/mx-sistemas-01']
+    paths:
+      - 'mx-system/**'
+      - '.github/workflows/mx-sistemas.yml'
+      - '!mx-system/*.md'
+permissions:
+  contents: read
+jobs:
+  comprobar:
+    strategy:
+      fail-fast: false
+      matrix:
+        imagen: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.imagen }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mx-system
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Hardware y herramientas
+        run: |
+          lscpu | grep -E 'Model name|Architecture|^CPU\(s\):'
+          clang --version
+          g++ --version
+      - name: Compilar y verificar
+        run: make -j2 test
+      - name: Medir contra C optimizado
+        run: make bench

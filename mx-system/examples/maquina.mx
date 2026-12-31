@@ -1,0 +1,32 @@
+backend system;
+
+# Máquina didáctica. Cada instrucción tiene opcode y operando de un byte.
+# 0 alto, 1 cargar, 2 sumar, 3 guardar, 4 leer, 5 repetir si A != 0.
+fn ejecutar(inicio: u64, pasos: u64) -> u64 {
+    reg pc = inicio;
+    reg a = 0;
+    var restante = pasos;
+    while restante > 0 {
+        let op = load8(pc);
+        let x = load8(pc+1);
+        pc = pc+2;
+        restante = restante-1;
+        if op == 0 { return a; }
+        else if op == 1 { a = x; }
+        else if op == 2 { a = (a + x) & 255; }
+        else if op == 3 { store8(x, a); }
+        else if op == 4 { a = load8(x); }
+        else if op == 5 { if a != 0 { pc = x; } }
+        else { return 256; }
+    }
+    return 257;
+}
+fn demo(x: u64) -> u64 {
+    # Cargar x, sumar 1, guardar y recargar en la dirección 24, parar.
+    store8(0,1); store8(1,x);
+    store16(2,0x0102);
+    store16(4,0x1803);
+    store16(6,0x1804);
+    store16(8,0);
+    return ejecutar(0,5);
+}
