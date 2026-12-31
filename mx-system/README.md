@@ -1,12 +1,12 @@
-# MX Sistemas 0.3
+# MX Sistemas 0.4
 
 Esta rama incorpora `backend system;` al proyecto Mundo X. Permite escribir funciones con memoria, registros locales, llamadas y control de flujo dinámico. La herramienta genera objetos ELF para Linux x86-64 y ARM64 que pueden enlazarse con C o C++. El compilador de circuitos existente sigue disponible sin cambios.
 
-[Arquitectura y resultados de 0.3](REGIONES.md) · [Ejemplo de cinco funciones](examples/regiones.mx) · [Pruebas y mediciones 0.2](LAPLACE.md) · [Ejemplos de Laplace](examples/laplace.mx) · [Resultados históricos 0.1](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
+[Emisor ARM64 y mediciones de 0.4](ARM64.md) · [Arquitectura y resultados de 0.3](REGIONES.md) · [Ejemplo de cinco funciones](examples/regiones.mx) · [Pruebas y mediciones 0.2](LAPLACE.md) · [Ejemplos de Laplace](examples/laplace.mx) · [Resultados históricos 0.1](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
 
 ## Primera prueba
 
-En Linux se usan Bash, GNU Make, Coreutils, G++ con C++17, hilos y los archivos de desarrollo de OpenSSL para las huellas de la caché. Para las pruebas y la emisión nativa hacen falta Python 3, GNU binutils y Clang con LLVM. El flujo probado usa Ubuntu 24.04 con `build-essential libssl-dev python3 binutils clang`. Ejecuta estas órdenes desde la raíz de la rama.
+En Linux se usan Bash, GNU Make, Coreutils, G++ con C++17, hilos y los archivos de desarrollo de OpenSSL para las huellas de la caché. El emisor directo de ARM64 está integrado en el compilador. Para las pruebas completas y la comparación con LLVM hacen falta además Python 3, GNU binutils y Clang. El flujo probado usa Ubuntu 24.04 con `build-essential libssl-dev python3 binutils clang`. Ejecuta estas órdenes desde la raíz de la rama.
 
 ```bash
 cd mx-system
@@ -18,9 +18,20 @@ make -j2
 
 La primera orden de ejecución entrega **42**. La máquina pequeña carga 41, suma uno, guarda el byte, lo lee y se detiene. Sus seis códigos de operación sirven para comprobar el lenguaje, sin depender de una ISO. El segundo programa devuelve 13330, que equivale a 0x3412. El tercero calcula 68 719 476 733 bytes con valor cero en un espacio lógico de 64 GiB con tres excepciones.
 
-## Novedades de 0.3
+## Emisor ARM64 de 0.4
 
-El [lector](src/reader.hpp) identifica regiones en paralelo y analiza funciones independientes. El [compilador](src/pipeline.hpp) registra qué funciones se llaman y vuelve a validar todo el módulo, incluso si encuentra resultados previos. El [emisor](src/llvm.hpp) genera cada función en un búfer independiente. El [controlador nativo](native.py) compila los fragmentos pendientes y enlaza los objetos en orden estable.
+En Linux x86-64 o ARM64 puedes generar un objeto AArch64 con el [emisor propio](src/arm64/backend.hpp). Este ejemplo desactiva Clang, omite la caché y muestra las funciones emitidas.
+
+```bash
+MX_CLANG=/bin/false ./mx obj examples/arm64.mx build/arm64.o --backend=mx --target=arm64 --no-cache --trace
+readelf -h -r build/arm64.o
+```
+
+Añade `--dotprod` si la CPU que lo ejecutará admite SDOT. El emisor directo trabaja por función, reutiliza la caché y genera el ELF en memoria. Las opciones `--whole`, `--split`, `--native` y la orden `asm` son exclusivas de LLVM. Para conservar las órdenes de 0.3, el valor predeterminado sigue siendo `--backend=llvm`. [Arquitectura, límites, prueba de la máquina y comparación nativa](ARM64.md).
+
+## Regiones y caché de 0.3
+
+El [lector](src/reader.hpp) identifica regiones en paralelo y analiza funciones independientes. El [compilador](src/pipeline.hpp) registra qué funciones se llaman y vuelve a validar todo el módulo, incluso si encuentra resultados previos. El [emisor LLVM](src/llvm.hpp) genera cada función en un búfer independiente. El [controlador nativo](native.py) compila los fragmentos pendientes y enlaza los objetos en orden estable.
 
 ```bash
 ./mx obj examples/regiones.mx build/regiones.o --jobs=4 --trace
@@ -38,8 +49,8 @@ Si solo cambias el número de trabajadores, se pueden reutilizar las mismas entr
 | `--entry=nombre` | Selecciona una función y sus dependencias para `ir`, `plan`, `header`, `llvm`, `asm` u `obj`. La orden `run` lo hace automáticamente. |
 | `--cache=DIR` | Selecciona un directorio de confianza para almacenar entradas de compilación. El controlador usa `build/cache` por defecto. |
 | `--no-cache` | Omite la lectura y escritura de resultados persistentes. |
-| `--split` | Genera objetos por función y los reúne con un enlace parcial. Es el modo predeterminado de `obj` para el anfitrión. |
-| `--whole` | Envía un módulo completo a Clang. Es el modo predeterminado de `obj` con destino explícito. La salida `asm` usa siempre un solo módulo. |
+| `--split` | Genera objetos por función y los reúne con un enlace parcial. Es el modo predeterminado de `obj` con LLVM para el anfitrión. |
+| `--whole` | Envía un módulo completo a Clang. Es el modo predeterminado de `obj` con LLVM y destino explícito. La salida `asm` usa siempre un solo módulo. |
 
 La emisión separada puede costar más en la primera compilación e impedir algunas optimizaciones entre funciones de LLVM. Para medir ambos modos en el proyecto concreto, usa `--whole` y `--split`. En compilación cruzada con varios objetos, `--split` requiere un enlazador compatible, como `ld.lld`.
 
@@ -101,7 +112,7 @@ Los argumentos se evalúan de izquierda a derecha. Una operación que falla inte
 ./mx xasm ../examples/mx_bell.mx
 ```
 
-`--native` habilita las capacidades de la máquina de compilación solo para el destino local. La opción `--raw` omite el optimizador de MXIR. Con `--local` se conserva el optimizador de MX Sistemas 0.1. Por defecto se habilitan las transformaciones de 0.2. La generación nativa continúa usando Clang con optimización O3. El controlador permite elegir el ejecutable de Clang mediante `MX_CLANG`.
+`--native` habilita las capacidades de la máquina de compilación solo para el destino local. La opción `--raw` omite el optimizador de MXIR. Con `--local` se conserva el optimizador de MX Sistemas 0.1. Por defecto se habilitan las transformaciones de 0.2. La ruta LLVM usa Clang con optimización O3. El controlador permite elegir el ejecutable de Clang mediante `MX_CLANG`.
 
 La función exportada recibe un puntero válido a la región de bytes, el tamaño, un puntero separado a un entero de error inicializado en cero y, a continuación, los argumentos MX. Los nombres exportados comienzan por `mx_`. Por ejemplo, desde C se puede llamar al objeto local con este programa.
 
@@ -118,7 +129,7 @@ int main(void) {
 }
 ```
 
-Guardado como `build/uso.c`, se enlaza con `cc build/uso.c build/vm.o -o build/uso`. La salida esperada es `12345678`. El proceso anfitrión debe aportar un búfer válido de la longitud indicada. El objeto puede necesitar las rutinas de memoria de la biblioteca C.
+Guardado como `build/uso.c`, se enlaza con `cc build/uso.c build/vm.o -o build/uso`. La salida esperada es `12345678`. El proceso anfitrión debe aportar un búfer válido de la longitud indicada. La ruta LLVM puede necesitar las rutinas de memoria de la biblioteca C. El emisor directo implementa las operaciones de memoria dentro del objeto.
 
 ## Qué optimiza MX
 
@@ -127,6 +138,7 @@ Guardado como `build/uso.c`, se enlaza con `cc build/uso.c build/vm.o -o build/u
 3. [El optimizador](src/optimizer.hpp) expande llamadas cortas con efectos conocidos, propaga constantes, reutiliza cálculos puros, detecta permutaciones de bits y elimina resultados sin uso. Conserva lecturas y divisiones que podrían fallar.
 4. [El análisis de flujo](src/state_graph.hpp) sigue una región uniforme comprobada a través de bifurcaciones y bucles. Puede sustituir `dot_i8(p,p,n)` por la suma de fondo y ajustes por escritura. Para `find8` examina las posiciones que pudieron cambiar y el primer hueco. Si una ruta pierde la garantía sobre el intervalo, MX mantiene la consulta original. [Detalles y límites](LAPLACE.md).
 5. [El intérprete](src/interpreter.hpp) permite contrastar los estados. [El emisor](src/llvm.hpp) genera LLVM IR. Clang y LLVM deciden las instrucciones finales, asignan registros físicos y generan objetos.
+6. El [emisor ARM64 de MX](src/arm64/lower.hpp) recibe el mismo MXIR optimizado. Selecciona instrucciones, asigna registros, resuelve saltos y construye el [ELF](src/arm64/elf.hpp) directamente.
 
 ## Límites de esta versión
 
