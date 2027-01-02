@@ -37,6 +37,7 @@ public:
     unsigned context_base=19; // X0 for leaves, X19 if preserved across calls
     explicit Code(std::string name):symbol{std::move(name),{},{}},
         range_error(label()),division_error(label()){}
+    void reserve(std::size_t words){symbol.words.reserve(words);}
     void put(Word instruction){symbol.words.push_back(instruction);}
     int label(){positions.push_back(unset);return int(positions.size()-1);}
     void bind(int id){
@@ -74,6 +75,17 @@ public:
     }
     Symbol finish(){
         auto& words=symbol.words;
+        // A local branch cannot exceed the function size. Most functions
+        // fit in the shortest branch range and need no relaxation table.
+        if(words.size()<(std::size_t(1)<<18)){
+            for(const auto& j:jumps){
+                const auto dest=positions.at(j.target);
+                if(dest==unset)throw std::runtime_error("salto ARM64 sin destino");
+                Word delta=Word(dest)-Word(j.at);
+                words[j.at]=j.ins|(j.ins==0x14000000u ? delta&0x03ffffffu : (delta&0x7ffffu)<<5);
+            }
+            return std::move(symbol);
+        }
         std::vector<std::size_t> extra(words.size()+1);
         auto distance=[&](const Jump& j){
             auto dst=positions.at(j.target);

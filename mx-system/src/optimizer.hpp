@@ -4,28 +4,28 @@
 #include "state_graph.hpp"
 #include <algorithm>
 #include <array>
-#include <map>
+#include <functional>
+#include <string_view>
 #include <optional>
 #include <sstream>
-#include <tuple>
 #include <utility>
 
 namespace mx {
 namespace opt {
 using Maybe = std::optional<U>;
 
-inline bool boundary(const std::string& op) {
+inline bool boundary(std::string_view op) {
     return op=="label" || op=="jmp" || op=="jz" || op=="ret";
 }
-inline bool effect(const std::string& op) {
+inline bool effect(std::string_view op) {
     return op=="call" || op=="copy" || op=="fill8" || op.compare(0,5,"store")==0;
 }
-inline bool pure(const std::string& op) {
+inline bool pure(std::string_view op) {
     // Even unused reads, divisions and bulk operations may trap.
     return !boundary(op) && !effect(op) && op!="find8" && op!="dot_i8" &&
            op.compare(0,4,"load")!=0 && op!="/" && op!="%";
 }
-inline Maybe fold(const std::string& op, U x, U y) {
+inline Maybe fold(std::string_view op, U x, U y) {
     if(op=="mov") return x;
     if(op=="neg") return U(0)-x;
     if(op=="~") return ~x;
@@ -59,7 +59,7 @@ inline Maybe fold(const std::string& op, U x, U y) {
 
 // Each output bit is either zero (-1) or a bit of one unmodified source.
 // Unknown or mixed-source expressions fall back to the original instructions.
-struct Bits { int source; std::array<int,64> at; };
+struct Bits { int source; std::array<std::int8_t,64> at; };
 inline Bits identity(int r) {
     Bits b{r,{}};
     for(int i=0;i<64;i++) b.at[i]=i;
@@ -72,32 +72,80 @@ inline Bits reversed(Bits b, int n) {
 }
 struct Stats { unsigned constants=0, reuse=0, permutations=0, background=0, dead=0; state::Report graph; };
 
+// Each pure result is single-assignment in the current block. Retain a
+// pointer into the fixed instruction vector and compare the full expression
+// on a hash match. No strings or operand arrays are copied into this table.
+class Expressions {
+    struct Slot { unsigned epoch=0; const Inst* inst=nullptr; };
+    std::vector<Slot> slots;
+public:
+    explicit Expressions(unsigned regs){
+        // At most one definition per register can enter the table.
+        std::size_t capacity=8;
+        while(capacity<2*regs)capacity*=2;
+        slots.resize(capacity);
+    }
+    int find_or_insert(const Inst& t,unsigned epoch) {
+        std::size_t h=std::hash<std::string_view>{}(t.op)^std::hash<U>{}(t.imm);
+        for(int v:t.args)h=h*1000003u+unsigned(v);
+        h^=h>>16;
+        for(;;++h){
+            auto& slot=slots[h&(slots.size()-1)];
+            if(slot.epoch!=epoch){
+                slot={epoch,&t};
+                return -1;
+            }
+            const auto& old=*slot.inst;
+            if(t.imm==old.imm && t.op==old.op && t.args==old.args)return old.dst;
+        }
+    }
+};
+
 inline void run(Function& f, Stats& stat) {
     std::vector<int> defs(f.regs);
     for(auto& t:f.code) if(t.dst>=0) ++defs[t.dst];
     for(int i=0;i<f.params;i++) ++defs[i];
-    using Key=std::tuple<std::string,std::vector<int>,U>;
-    std::map<Key,int> cache;
-    std::map<int,U> known;
-    std::map<int,int> alias;
-    std::map<int,Bits> bit;
-    std::optional<Inst> fill;
-    auto reset=[&](){ cache.clear(); known.clear(); alias.clear(); bit.clear(); fill.reset(); };
-    auto get=[&](int r)->Maybe{
-        auto it=known.find(r);
-        return it==known.end()?Maybe{}:Maybe{it->second};
+    // A boundary invalidates facts in constant time. Bit maps are only
+    // materialized for actual permutations, never for unrelated operands.
+    struct Origin { int source,permutation; };
+    struct Fact {
+        unsigned epoch=0;
+        int alias=-1;
+        Maybe number;
+        Origin origin{-1,-1};
     };
-    auto bits=[&](int r){auto a=bit.find(r); return a==bit.end()?identity(r):a->second;};
+    std::vector<Fact> facts(f.regs);
+    std::vector<Bits> permutations;
+    Expressions expressions(f.regs);
+    unsigned epoch=1;
+    const Inst* fill=nullptr;
+    auto reset=[&](){ ++epoch; permutations.clear(); fill=nullptr; };
+    auto get=[&](int r)->Maybe{
+        return r>=0 && facts[r].epoch==epoch ? facts[r].number : Maybe{};
+    };
+    auto origin=[&](int r){
+        return facts[r].epoch==epoch ? facts[r].origin : Origin{r,-1};
+    };
+    auto bits=[&](int r){
+        const auto o=origin(r);
+        return o.permutation<0 ? identity(o.source) : permutations[o.permutation];
+    };
     for(auto& t:f.code){
-        for(int& r:t.args) if(alias.count(r)) r=alias.at(r);
+        for(int& r:t.args){
+            const auto& fact=facts[r];
+            if(fact.epoch==epoch && fact.alias>=0)r=fact.alias;
+        }
+        // String views let short opcode tests compare length first, even
+        // after an earlier fold has changed this instruction in place.
+        auto opcode=[&](){return std::string_view(t.op);};
         if(boundary(t.op)){reset();continue;}
-        if(effect(t.op)) fill.reset();
-        if(t.op=="fill8") fill=t;
+        if(effect(t.op)) fill=nullptr;
+        if(opcode()=="fill8") fill=&t;
         if(t.dst<0) continue;
         if(defs[t.dst]>1){reset();continue;}
         auto literal=[&](U n){t.op="const"; t.imm=n; t.args.clear();};
         auto copy=[&](int r){t.op="mov"; t.imm=0; t.args={r};};
-        if(t.op=="find8" && fill && t.args[0]==fill->args[0] && t.args[1]==fill->args[1]){
+        if(opcode()=="find8" && fill && t.args[0]==fill->args[0] && t.args[1]==fill->args[1]){
             // Successful fill validated this exact span. Preserve it and every
             // observable write. A search of the known uniform region is O(1).
             auto a=get(t.args[2]), b=get(fill->args[2]);
@@ -111,70 +159,72 @@ inline void run(Function& f, Stats& stat) {
                 ++stat.background;
             }
         }
-        if(t.op=="dot_i8" && fill && t.args[0]==fill->args[0] &&
+        if(opcode()=="dot_i8" && fill && t.args[0]==fill->args[0] &&
            t.args[1]==fill->args[0] && t.args[2]==fill->args[1]){
             // Exactly the same validated span, interpreted twice as signed i8.
             t.op="uniform_dot";
             t.args={fill->args[2],t.args[2]};
             ++stat.background;
         }
-        if(pure(t.op) || t.op=="/" || t.op=="%"){
+        if(pure(t.op) || opcode()=="/" || opcode()=="%"){
             int a=t.args.empty()?-1:t.args[0], b=t.args.size()<2?-1:t.args[1];
             Maybe x=get(a), y=get(b);
             if(x && (b<0 || y)) {
                 if(auto v=fold(t.op,*x,y.value_or(0))){literal(*v);++stat.constants;}
             } else if(b>=0){
-                if(x && !y && (t.op=="&"||t.op=="|"||t.op=="^"||t.op=="+"||t.op=="*")){
+                if(x && !y && (opcode()=="&"||opcode()=="|"||opcode()=="^"||opcode()=="+"||opcode()=="*")){
                     std::swap(t.args[0],t.args[1]);std::swap(a,b);std::swap(x,y);
                 }
-                if((a==b && (t.op=="^" || t.op=="-")) || (y==0 && (t.op=="*"||t.op=="&"))) literal(0);
-                else if((y==0 && (t.op=="+"||t.op=="-"||t.op=="^"||t.op=="|"||t.op=="<<"||t.op==">>")) ||
-                        (y==1 && (t.op=="*"||t.op=="/")) || (y==~U(0) && t.op=="&") ||
-                        (a==b && (t.op=="|"||t.op=="&"))) copy(a);
+                if((a==b && (opcode()=="^" || opcode()=="-")) || (y==0 && (opcode()=="*"||opcode()=="&"))) literal(0);
+                else if((y==0 && (opcode()=="+"||opcode()=="-"||opcode()=="^"||opcode()=="|"||opcode()=="<<"||opcode()==">>")) ||
+                        (y==1 && (opcode()=="*"||opcode()=="/")) || (y==~U(0) && opcode()=="&") ||
+                        (a==b && (opcode()=="|"||opcode()=="&"))) copy(a);
             }
             std::optional<Bits> p;
-            if(t.op=="&" && y){
+            if(opcode()=="&" && y){
                 p=bits(a);
                 for(int i=0;i<64;i++) if(!((*y>>i)&1)) p->at[i]=-1;
-            } else if((t.op=="<<" || t.op==">>") && y){
+            } else if((opcode()=="<<" || opcode()==">>") && y){
                 auto src=bits(a);p=src;
-                int d=int(*y&63)*(t.op=="<<" ? -1:1);
+                int d=int(*y&63)*(opcode()=="<<" ? -1:1);
                 for(int i=0;i<64;i++) p->at[i]=i+d<0 || i+d>=64?-1:src.at[i+d];
-            } else if(t.op=="|" || t.op=="^"){
+            } else if((opcode()=="|" || opcode()=="^") && origin(a).source==origin(b).source){
                 auto left=bits(a), right=bits(b);
-                if(left.source==right.source){
-                    p=left;
-                    for(int i=0;i<64;i++){
-                        int l=left.at[i],r=right.at[i];
-                        if(l!=-1 && r!=-1 && l!=r){p.reset();break;}
-                        p->at[i]=(l==r && t.op=="^")?-1:std::max(l,r);
-                    }
+                p=left;
+                for(int i=0;i<64;i++){
+                    int l=left.at[i],r=right.at[i];
+                    if(l!=-1 && r!=-1 && l!=r){p.reset();break;}
+                    p->at[i]=(l==r && opcode()=="^")?-1:std::max(l,r);
                 }
-            } else if(t.op=="bswap16" || t.op=="bswap32" || t.op=="bswap64"){
-                p=reversed(bits(a), t.op=="bswap16"?16:t.op=="bswap32"?32:64);
+            } else if(opcode()=="bswap16" || opcode()=="bswap32" || opcode()=="bswap64"){
+                p=reversed(bits(a), opcode()=="bswap16"?16:opcode()=="bswap32"?32:64);
             }
+            auto& fact=facts[t.dst];
+            fact.epoch=epoch;
+            fact.origin={t.dst,-1};
             if(p){
                 auto init=identity(p->source);
                 if(p->at==init.at) {copy(p->source);++stat.permutations;}
                 else for(int n:{16,32,64}){
                     if(reversed(init,n).at==p->at){
                         auto op="bswap"+std::to_string(n);
-                        if(t.op!=op || t.args[0]!=p->source) ++stat.permutations;
+                        if(opcode()!=op || t.args[0]!=p->source) ++stat.permutations;
                         t.op=op; t.args={p->source};break;
                     }
                 }
-                bit[t.dst]=*p;
             }
-            if(t.op=="const") known[t.dst]=t.imm;
-            if(pure(t.op) && t.op!="mov"){
-                auto entry=cache.emplace(Key{t.op,t.args,t.imm},t.dst);
-                if(!entry.second){copy(entry.first->second);++stat.reuse;}
+            if(opcode()=="const")fact.number=t.imm;
+            if(opcode()!="mov" && pure(t.op)){
+                int prior=expressions.find_or_insert(t,epoch);
+                if(prior>=0){copy(prior);++stat.reuse;}
             }
-            if(t.op=="mov"){
-                // No register writes with >1 definition survive a block reset.
-                alias[t.dst]=t.args[0];
-                if(auto c=get(t.args[0])) known[t.dst]=*c;
-                bit[t.dst]=bits(t.args[0]);
+            if(opcode()=="mov"){
+                fact.alias=t.args[0];
+                if(auto c=get(fact.alias))fact.number=*c;
+                fact.origin=origin(fact.alias);
+            }else if(p){
+                fact.origin={p->source,int(permutations.size())};
+                permutations.push_back(*p);
             }
         }
     }

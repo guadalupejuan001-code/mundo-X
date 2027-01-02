@@ -45,7 +45,7 @@ inline std::vector<reader::Span> locate(const string& src,const Options& o,
             return v;
         } catch(const cache::Invalid&){}
     }
-    auto v=reader::index(src,o.jobs);
+    auto v=reader::index(src,src.size()<131072?1:o.jobs);
     t.chunks=unsigned((src.size()+reader::chunk_size-1)/reader::chunk_size);
     if(store.enabled())store.put(key,cache::pack(v));
     return v;

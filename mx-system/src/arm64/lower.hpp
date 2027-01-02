@@ -21,16 +21,16 @@ inline Word binary(const std::string& op){
 
 // Join single-use values within a basic block. Nothing is moved past
 // another operation, a branch target, an effect or a potential trap.
-inline Function combine(const Function& src){
+inline void combine(Function& src){
     std::vector<int> defs(src.regs),uses(src.regs);
     for(int i=0;i<src.params;++i)defs[i]=1;
     for(auto& t:src.code){
         if(t.dst>=0)++defs[t.dst];
         for(int i:t.args)++uses[i];
     }
-    Function f{src.name,src.params,src.regs,{}};
+    std::size_t write=0;
     for(std::size_t i=0;i<src.code.size();i++){
-        auto t=src.code[i];
+        auto& t=src.code[i];
         auto disposable=[&]{
             return t.dst>=0 && defs[t.dst]==1 && uses[t.dst]==1 && i+1<src.code.size();
         };
@@ -56,9 +56,10 @@ inline Function combine(const Function& src){
                 }
             }
         }
-        f.code.push_back(std::move(t));
+        if(&src.code[write]!=&t)src.code[write]=std::move(t);
+        ++write;
     }
-    return f;
+    src.code.resize(write);
 }
 
 // Only eliminate a literal if the immediately following instruction is
@@ -81,12 +82,14 @@ inline std::vector<bool> immediate_pairs(const Function& f){
     return result;
 }
 
-inline Product lower(const Function& source,bool dotprod){
+inline Product lower(Function source,bool dotprod){
     auto pattern=patterns::match(source);
     if(pattern.bytes)return {patterns::movbe(source,pattern),Route::movbe};
     if(auto simple=patterns::affine(source))return {std::move(*simple),Route::affine};
-    const auto f=combine(source);
+    combine(source);
+    const auto& f=source;
     Code a("mx_"+f.name);
+    a.reserve(f.code.size());
     Frame frame(f);
     std::map<U,int> labels;
     for(auto& t:f.code)if(t.op=="label")labels.emplace(t.imm,a.label());

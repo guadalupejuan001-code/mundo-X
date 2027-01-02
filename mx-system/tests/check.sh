@@ -87,7 +87,7 @@ for step in cold warm edited;do
         sed -i 's/# store8/store8/' "$work/cambio.mx"
         expected=160
     fi
-    ./mx obj "$work/cambio.mx" "$work/m.o" --cache="$work/cache" --jobs=4 --trace 2>"$work/log" || { cat "$work/log"; exit 1; }
+    ./mx obj "$work/cambio.mx" "$work/m.o" --backend=llvm --cache="$work/cache" --jobs=4 --trace 2>"$work/log" || { cat "$work/log"; exit 1; }
     cat "$work/log"
     case $step in
         cold) grep -q 'compiled=5 reused=0' "$work/log" ;;
@@ -99,6 +99,6 @@ for step in cold warm edited;do
     "${CXX:-g++}" "$work/caller.cpp" "$work/m.o" -o "$work/example"
     "$work/example" "$expected"
 done
-./mx obj "$work/cambio.mx" "$work/sub.o" --entry=avance --cache="$work/cache" --trace
+./mx obj "$work/cambio.mx" "$work/sub.o" --backend=llvm --entry=avance --cache="$work/cache" --trace
 test "$(nm -g --defined-only "$work/sub.o" | awk '{print $3}')" = mx_avance
 echo 'MX_REGIONS_PASS cold=5 warm=0 edit=3 parsed=1 isolated=2 original=144 edited=160 entry=1'

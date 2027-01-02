@@ -29,6 +29,7 @@ test: all build/a64_units build/syntax build/reference build/paths build/compose
 	bash tests/check.sh
 	bash tests/a64_regression.sh
 bench: all
+	bash tests/cold_ci.sh
 	python3 tests/session_bench.py
 	bash tests/direct.sh bench
 	bash tests/bench.sh

@@ -33,6 +33,60 @@ inline Product unpack(const std::string& data,const Function& f){
     r.end();
     return u;
 }
+inline std::vector<std::uint8_t> assemble(const std::vector<Symbol>& symbols,
+        const std::vector<Route>& routes,const pipeline::Trace& stats,
+        const pipeline::Options& opt,std::ostream& log){
+    auto out=elf(symbols);
+    if(opt.trace){
+        std::size_t count=0,rels=0;
+        for(auto& s:symbols){count+=s.words.size();rels+=s.calls.size();}
+        log<<"MX_A64 backend=mx compiled="<<stats.emitted<<" reused="<<stats.emit_hits
+           <<" movbe="<<std::count(routes.begin(),routes.end(),Route::movbe)
+           <<" affine="<<std::count(routes.begin(),routes.end(),Route::affine)
+           <<" general="<<std::count(routes.begin(),routes.end(),Route::general)
+           <<" relocations="<<rels<<" words="<<count<<" dotprod="<<opt.dot
+           <<" elf_bytes="<<out.size()<<"\n";
+    }
+    return out;
+}
+
+// Standalone clean build. Parse and validate every function before selecting
+// the active closure. Fuse optimization and lowering on each worker, keeping
+// original bodies immutable whenever cross-function analysis can inspect them.
+inline std::vector<std::uint8_t> compile_once(const std::string& src,pipeline::Options opt,
+                                               std::ostream& log){
+    if(!opt.cache_dir.empty())throw std::logic_error("se esperaba una compilación sin caché");
+    if(src.size()<4096)opt.jobs=1;
+    pipeline::Trace stats;
+    auto in=pipeline::read(src,opt,cache::Store(""),stats);
+    const pipeline::Selection sel(in,opt,stats);
+    const auto n=sel.order.size();
+    std::vector<const Function*> originals;
+    if(stats.edges && !opt.raw && !opt.local)
+        for(auto i:sel.order)originals.push_back(&in.units[i].fn);
+    const state::Calls calls(originals);
+    std::vector<Symbol> symbols(n);
+    std::vector<Route> routes(n);
+    std::vector<unsigned> loops(n);
+    stats.emitters=parallel::each(n,opt.jobs,[&](std::size_t j){
+        auto& parsed=in.units[sel.order[j]].fn;
+        Function f=originals.empty()?std::move(parsed):Function(parsed);
+        if(!opt.raw)loops[j]=mx::optimize_one(f,calls,!opt.local).graph.loops;
+        auto product=lower(std::move(f),opt.dot);
+        routes[j]=product.route;
+        symbols[j]=std::move(product.symbol);
+    });
+    stats.emitted=unsigned(n);
+    if(!opt.raw){stats.optimized=stats.emitted;stats.optimizers=stats.emitters;}
+    auto bytes=assemble(symbols,routes,stats,opt,log);
+    if(opt.trace){
+        stats.print(log,opt);
+        log<<"MX_COLD cache=0 session=0 laplace="
+           <<std::accumulate(loops.begin(),loops.end(),0u)<<"\n";
+    }
+    return bytes;
+}
+
 inline std::vector<std::uint8_t> object(pipeline::Result& result,const pipeline::Options& opt,
                                         std::ostream& log){
     const cache::Store store(opt.cache_dir);
@@ -63,17 +117,6 @@ inline std::vector<std::uint8_t> object(pipeline::Result& result,const pipeline:
     });
     stats.emit_hits=std::accumulate(hits.begin(),hits.end(),0u);
     stats.emitted=unsigned(funcs.size())-stats.emit_hits;
-    auto out=elf(symbols);
-    if(opt.trace){
-        std::size_t count=0,rels=0;
-        for(auto& s:symbols){count+=s.words.size();rels+=s.calls.size();}
-        log<<"MX_A64 backend=mx compiled="<<stats.emitted<<" reused="<<stats.emit_hits
-           <<" movbe="<<std::count(routes.begin(),routes.end(),Route::movbe)
-           <<" affine="<<std::count(routes.begin(),routes.end(),Route::affine)
-           <<" general="<<std::count(routes.begin(),routes.end(),Route::general)
-           <<" relocations="<<rels<<" words="<<count<<" dotprod="<<opt.dot
-           <<" elf_bytes="<<out.size()<<"\n";
-    }
-    return out;
+    return assemble(symbols,routes,stats,opt,log);
 }
 } // namespace mx::a64

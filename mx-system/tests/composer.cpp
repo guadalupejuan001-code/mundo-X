@@ -65,9 +65,52 @@ static void scalar_laws() {
     }
 }
 
+// Contrastar la composición directa con la iteración literal, incluyendo
+// límites invertidos, pasos descendentes, desbordes y contador observable.
+static unsigned literal_loops() {
+    std::mt19937_64 rng(93123);
+    unsigned count=0;
+    for (const char* expression:{"x","0","1","x+1","3*x+7","-x","x-x",
+                                 "3*(x-7)-x","x*18446744073709551615+3"}) {
+        for (const bool up:{false,true}) for (const bool left:{false,true}) {
+            for (const U initial:{0,7,17}) {
+                std::string condition=left?"i":"7";
+                condition+=left==up?"<":">";
+                condition+=left?"7":"i";
+                const auto raw=parse("var x=s; var i="+std::to_string(initial)+"; while "+
+                    condition+" { x="+expression+"; "+(up?"i=1+i;":"i=i-1;")+" } return x+i;");
+                const auto& f=raw.funcs.front();
+                std::size_t head=0,back=0;
+                for (std::size_t j=0;j<f.code.size();++j) {
+                    if(f.code[j].op=="label" && !head)head=j;
+                    if(f.code[j].op=="jmp")back=j;
+                }
+                check(head && back>head && mx::laplace::detail::literal_loop(f,head,head+3,back),
+                      "ruta directa de Laplace");
+                const auto direct=composed(raw);
+                straight(direct);
+                for (unsigned rep=0;rep<8;++rep) {
+                    const std::vector<U> args{0,rng(),0,0};
+                    check(run(direct,args,64)==run(raw,args),"ley literal y contador");
+                    ++count;
+                }
+            }
+        }
+    }
+    // Una unión puede cambiar el valor inicial. Un acceso a memoria o la
+    // división por cero conserva sus efectos y no entra en la ley directa.
+    auto branch=parse("var x=s; var i=0; if n { i=5; } while i<7 { x=x*3+1; i=i+1; } return x+i;");
+    auto dynamic=composed(branch);
+    for (U n:{0,1})check(run(branch,{n,9,0,0})==run(dynamic,{n,9,0,0}),"entrada condicional");
+    for (const std::string expr:{"x*i","x*x","x/0","load8(x)","twice(x)"})
+        composed(parse("var x=s; var i=0; while i<7 { x="+expr+"; i=i+1; } return x;"),0);
+    return count;
+}
+
 int main() {
     constexpr U max=~U(0);
     scalar_laws();
+    const auto literals=literal_loops();
     std::mt19937_64 rng(29017);
     const auto raw=parse("var i=0; var x=s; while i<n { x=x*m+k; i=i+1; } return x;");
     const auto fast=composed(raw);
@@ -169,5 +212,5 @@ int main() {
     code.insert(code.begin(),4096-original,mx::Inst{"nop",-1,{},0,{},1});
     check(!mx::laplace::compose(full.funcs[0]) && code.size()==4096,"tope de instrucciones");
     check(run(full,{2,1,3,2})==17,"ejecución sin transformación");
-    std::cout<<"MX_COMPOSER_PASS differential="<<(1000+48+comparisons)<<"\n";
+    std::cout<<"MX_COMPOSER_PASS differential="<<(1000+48+comparisons+literals)<<" literal="<<literals<<"\n";
 }

@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 # Fast startup without spawning make or dirname on every invocation.
 case "$0" in
@@ -30,7 +30,7 @@ if (( $# < 3 )); then "$compiler" --help; exit 2; fi
 kind=$1; src=$2; dst=$3; shift 3
 if [[ "$dst" == -* || "$src" -ef "$dst" || -d "$dst" ]]; then echo 'Ruta de salida no válida' >&2; exit 2; fi
 target=host; flags=(); opts=(); dot=0; tune=0
-split=auto; native_opts=(); backend=llvm
+split=auto; native_opts=(); backend=auto; explicit_cache=0
 while (( $# )); do
   case "$1" in
     --target=arm64|--target=x86_64|--target=host) target=${1#*=} ;;
@@ -41,15 +41,22 @@ while (( $# )); do
         if [[ $kind != obj || $split != auto ]]; then echo 'Selecciona --split o --whole solo con obj' >&2; exit 2; fi
         split=${1#--} ;;
     --trace|--jobs=*) opts+=("$1"); native_opts+=("$1") ;;
-    --no-cache|--cache=*) cache=$1 ;;
+    --no-cache|--cache=*) cache=$1; explicit_cache=1 ;;
     --raw|--local|--entry=*) opts+=("$1") ;;
     *) echo "Opción no válida $1" >&2; exit 2 ;;
   esac
   shift
 done
+# ARM64 objects use the native MX emitter in one fresh process. LLVM-only
+# switches and other targets keep their existing driver.
+if [[ $backend == auto && $kind == obj && $split == auto && $tune == 0 &&
+      ( $target == arm64 || ( $target == host && ${HOSTTYPE:-} == aarch64 ) ) ]]; then
+    backend=mx
+fi
 if [[ $backend == mx ]]; then
+    if (( !explicit_cache )); then cache=--no-cache; fi
     if [[ $kind != obj || $split != auto || $tune == 1 || $target == x86_64 ||
-          ( $target == host && $(uname -m) != aarch64 ) ]]; then
+          ( $target == host && ${HOSTTYPE:-} != aarch64 ) ]]; then
         echo 'El emisor directo requiere obj --backend=mx --target=arm64 [--dotprod], sin --native, --whole ni --split' >&2
         exit 2
     fi

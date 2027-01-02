@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ir.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -32,6 +33,9 @@ inline std::vector<Token> tokenize(std::string_view src, unsigned line=1, unsign
                                    std::size_t* header_end=nullptr) {
     if (src.size() > 1024 * 1024) error({"", 1, 1}, "fuente de más de 1 MiB");
     std::vector<Token> out;
+    // The module header needs three tokens plus EOF. Bound the initial
+    // allocation even when the source consists mostly of comments.
+    out.reserve(header_end ? 4 : std::min<std::size_t>(src.size()/2+1,4096));
     std::size_t i = 0;
     while (i < src.size() && (!header_end || out.size()<3)) {
         const char c = src[i];
@@ -43,7 +47,7 @@ inline std::vector<Token> tokenize(std::string_view src, unsigned line=1, unsign
             continue;
         }
         if (c == ' ' || c == '\t') { ++i; ++col; continue; }
-        if (c == '#' || src.compare(i, 2, "//") == 0) {
+        if (c == '#' || (c == '/' && i+1 < src.size() && src[i+1] == '/')) {
             while (i < src.size() && src[i] != '\n' && src[i] != '\r') { ++i; ++col; }
             continue;
         }
@@ -53,11 +57,12 @@ inline std::vector<Token> tokenize(std::string_view src, unsigned line=1, unsign
             while (i < src.size() && (digit(src[i]) || letter(src[i]))) ++i;
             if (i - start > 128) error({"", line, col}, "nombre o número demasiado largo");
         } else {
-            const auto pair = src.substr(i, 2);
-            if (pair == "&&" || pair == "||")
-                error({"", line, col}, "operador no disponible '" + std::string(pair) + "'");
-            if (pair == "->" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" ||
-                pair == "<<" || pair == ">>") i += 2;
+            const char next = i+1 < src.size() ? src[i+1] : 0;
+            if ((c=='&' || c=='|') && next==c)
+                error({"", line, col}, "operador no disponible '" + std::string(2,c) + "'");
+            if ((c=='-' && next=='>') ||
+                (next=='=' && (c=='=' || c=='!' || c=='<' || c=='>')) ||
+                ((c=='<' || c=='>') && next==c)) i += 2;
             else if (std::string_view("(){}:;,=+-*/%<>!~&|^").find(c) != std::string::npos) ++i;
             else error({"", line, col}, "carácter no válido");
         }
@@ -102,21 +107,25 @@ inline const std::map<std::string, int> builtins{
     {"find8", 3}, {"fill8", -3}, {"copy", -3}, {"dot_i8", 3}
 };
 
-inline bool keyword(const std::string& name) {
+inline bool keyword(std::string_view name) {
     return name == "backend" || name == "system" || name == "fn" || name == "u64" ||
            name == "let" || name == "var" || name == "reg" || name == "while" ||
            name == "if" || name == "else" || name == "return";
 }
 
-inline int precedence(const std::string& op) {
-    if (op == "|") return 1;
-    if (op == "^") return 2;
-    if (op == "&") return 3;
+inline int precedence(std::string_view op) {
+    if (op.size()==1) switch (op[0]) {
+        case '|': return 1;
+        case '^': return 2;
+        case '&': return 3;
+        case '<': case '>': return 5;
+        case '+': case '-': return 7;
+        case '*': case '/': case '%': return 8;
+        default: return 0;
+    }
     if (op == "==" || op == "!=") return 4;
-    if (op == "<" || op == "<=" || op == ">" || op == ">=") return 5;
+    if (op == "<=" || op == ">=") return 5;
     if (op == "<<" || op == ">>") return 6;
-    if (op == "+" || op == "-") return 7;
-    if (op == "*" || op == "/" || op == "%") return 8;
     return 0;
 }
 
@@ -138,15 +147,15 @@ class Parser {
 
     Function& fn() { return program.funcs.back(); }
     const Token& here() const { return tokens[pos]; }
-    bool accept(const std::string& s) {
+    bool accept(std::string_view s) {
         if (here().text != s) return false;
         ++pos;
         return true;
     }
-    void expect(const std::string& s) {
-        if (!accept(s)) error(here(), "se esperaba '" + s + "'");
+    void expect(std::string_view s) {
+        if (!accept(s)) error(here(), "se esperaba '" + std::string(s) + "'");
     }
-    Token identifier(bool declaration) {
+    const Token& identifier(bool declaration) {
         const Token& t = here();
         if (t.text.empty() || !letter(t.text[0]) || keyword(t.text))
             error(t, "se esperaba un identificador");
@@ -208,7 +217,7 @@ class Parser {
         return emit(name, "call", new_reg(name), std::move(args), 0, name.text);
     }
     int operand(int depth) {
-        const Token t = here();
+        const Token& t = here();
         if (accept("(")) {
             const int value = expression(depth + 1);
             expect(")");
@@ -222,7 +231,7 @@ class Parser {
             ++pos;
             return emit(t, "const", new_reg(t), {}, number(t));
         }
-        const Token name = identifier(false);
+        const Token& name = identifier(false);
         if (here().text == "(") return call(name, depth, false);
         const auto* local = lookup(name);
         if (!local) error(name, "variable desconocida '" + name.text + "'");
@@ -234,7 +243,7 @@ class Parser {
         for (;;) {
             const int prec = precedence(here().text);
             if (prec < min_prec) return left;
-            const Token op = tokens[pos++];
+            const Token& op = tokens[pos++];
             const int right = expression(depth + 1, prec + 1);
             left = emit(op, op.text, new_reg(op), {left, right});
         }
@@ -256,7 +265,7 @@ class Parser {
     }
     bool statement(int depth) {
         check_depth(depth);
-        const Token t = here();
+        const Token& t = here();
         if (accept("return")) {
             const int value = expression(1);
             expect(";");
@@ -264,7 +273,7 @@ class Parser {
             return true;
         }
         if (accept("let") || accept("var") || accept("reg")) {
-            const Token name = identifier(true);
+            const Token& name = identifier(true);
             if (accept(":")) expect("u64");
             expect("=");
             const int value = expression(1);
@@ -300,7 +309,7 @@ class Parser {
             if (!yes) emit(t, "label", -1, {}, end);
             return yes && no;
         }
-        const Token name = identifier(false);
+        const Token& name = identifier(false);
         if (here().text == "(") {
             call(name, 0, true);
         } else {
@@ -314,13 +323,14 @@ class Parser {
         expect(";");
         return false;
     }
-    void function() {
+    void function(std::size_t reserve=0) {
         if (program.funcs.size() >= 128) error(here(), "más de 128 funciones");
         expect("fn");
-        const Token name = identifier(true);
+        const Token& name = identifier(true);
         if (!index.emplace(name.text, program.funcs.size()).second)
             error(name, "función duplicada '" + name.text + "'");
         program.funcs.emplace_back();
+        fn().code.reserve(reserve);
         fn().name = name.text;
         calls.emplace_back();
         scopes.emplace_back();
@@ -329,7 +339,7 @@ class Parser {
         if (!accept(")")) {
             do {
                 if (fn().params == 16) error(here(), "más de 16 parámetros");
-                const Token param = identifier(true);
+                const Token& param = identifier(true);
                 expect(":");
                 expect("u64");
                 declare(param, false);
@@ -368,7 +378,7 @@ public:
     // Successful units keep relative positions, so they can move between edits.
     Unit parse_unit() {
         const auto line=here().line, column=here().column;
-        function();
+        function(std::min<std::size_t>(tokens.size()/2,4096));
         if(!here().text.empty()) error(here(), "se esperaba el fin de la función");
         for(auto& t:fn().code) t.line-=int(line-1);
         for(auto& c:calls.front()){

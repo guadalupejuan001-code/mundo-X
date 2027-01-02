@@ -36,7 +36,7 @@ static void header(const mx::Program& p) {
     std::cout<<"#ifdef __cplusplus\n}\n#endif\n";
 }
 static void help(){
-    std::cout<<"MX sistemas 0.5\n"
+    std::cout<<"MX sistemas 0.6\n"
       "  mx check|plan|ir|llvm|header programa.mx [--local|--raw]\n"
       "  mx run programa.mx funcion [numeros...] [--mem=bytes] [--budget=pasos] [--sparse] [--local|--raw]\n"
       "  mx obj|asm programa.mx salida [--target=arm64|x86_64|host] [--native|--dotprod] [--local|--raw]\n"
@@ -106,6 +106,10 @@ int main(int argc,char** argv) try {
         std::cout.write(bytes.data(),bytes.size());
         return std::cout.flush().good()?0:1;
     };
+    if(mode=="a64" && opt.cache_dir.empty()){
+        auto bytes=mx::a64::compile_once(src,opt,std::cerr);
+        return deliver(mx::session::view(bytes));
+    }
     if(reuse){
         mx::cache::Writer input;
         input.text(mode);input.text(opt.entry);

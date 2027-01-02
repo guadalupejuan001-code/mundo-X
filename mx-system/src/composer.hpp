@@ -71,6 +71,110 @@ inline void record(const Inst& t, std::vector<std::optional<U>>& constants) {
     constants[t.dst]=v;
 }
 
+inline bool replace(Function& f,std::size_t head,std::size_t back,Builder& b,
+                    U& next_label,std::size_t& resume) {
+    if (b.regs>1024 || f.code.size()-(back+1-head)+b.code.size()>4096) return false;
+    // Reutilizar el espacio de la región. Desplazar el sufijo como máximo
+    // una vez y transferir los operandos sin volver a reservarlos.
+    const auto old=back+1-head;
+    const auto shared=std::min(old,b.code.size());
+    std::move(b.code.begin(),b.code.begin()+shared,f.code.begin()+head);
+    if (b.code.size()<old)
+        f.code.erase(f.code.begin()+head+shared,f.code.begin()+back+1);
+    else if (b.code.size()>old)
+        f.code.insert(f.code.begin()+back+1,std::make_move_iterator(b.code.begin()+shared),
+                      std::make_move_iterator(b.code.end()));
+    f.regs=b.regs;
+    next_label=b.next_label;
+    resume=head+b.code.size();
+    return true;
+}
+
+// Misma forma MXIR para la ley directa y para la deducción general.
+// Los coeficientes 0 y 1 comparten los registros iniciales del constructor.
+inline void emit_power(Builder& b,int zero,int one,int state,U scale,U offset) {
+    const auto coeff=[&](U k) { return k==0?zero:k==1?one:b.constant(k); };
+    const int factor=coeff(scale), bias=coeff(offset);
+    int y=scale==0?zero:scale==1?state:b.temp("*",factor,state);
+    if (offset) y=y==zero?bias:b.temp("+",y,bias);
+    if (y!=state) b.put("mov",state,{y});
+}
+
+// Forma directa del while: límites literales, una asignación afín a una
+// variable y avance unitario. El parser asigna registros consecutivos a los
+// temporales de una expresión, inaccesibles fuera de ella. Si el cuerpo no
+// cumple esta forma, se conserva el análisis general de dependencias.
+struct LiteralLoop {
+    int counter,limit,state;
+    U scale,offset;
+};
+inline std::optional<LiteralLoop> literal_loop(const Function& f,std::size_t head,
+                                               std::size_t jump,std::size_t back) {
+    if (jump!=head+3 || back<jump+5 || back-head>96) return {};
+    const auto& code=f.code;
+    const auto& bound=code[head+1];
+    const auto& cmp=code[head+2];
+    const auto& assign=code[back-4];
+    const auto& unit=code[back-3];
+    const auto& step=code[back-2];
+    const auto& inc=code[back-1];
+    if (bound.op!="const" || (cmp.op!="<" && cmp.op!=">") ||
+        cmp.dst!=code[jump].args[0] || assign.op!="mov" || inc.op!="mov" ||
+        unit.op!="const" || unit.imm!=1 || inc.args[0]!=step.dst) return {};
+    const int counter=inc.dst,limit=bound.dst,state=assign.dst;
+    if (state==counter || state>=limit || counter>=limit) return {};
+    const bool left=cmp.args[0]==counter && cmp.args[1]==limit;
+    if (!left && (cmp.args[0]!=limit || cmp.args[1]!=counter)) return {};
+    const bool up=left==(cmp.op=="<");
+    if (step.op!=(up?"+":"-")) return {};
+    if (!(step.args[0]==counter && step.args[1]==unit.dst) &&
+        !(up && step.args[0]==unit.dst && step.args[1]==counter)) return {};
+
+    // La última definición del contador debe venir de un literal del
+    // mismo bloque básico. Una unión de control invalida esta garantía.
+    std::size_t init=head;
+    while (init && code[init-1].dst!=counter) {
+        if (code[init-1].dst<0) return {};
+        --init;
+    }
+    if (init<2 || code[init-1].op!="mov" || code[init-2].op!="const" ||
+        code[init-1].args[0]!=code[init-2].dst) return {};
+    const U start=code[init-2].imm;
+    const U n=up ? (start<bound.imm?bound.imm-start:0) : (start>bound.imm?start-bound.imm:0);
+
+    // Evaluar directamente las parejas (a,b) de cada expresión a*x+b.
+    // La multiplicación solo se admite si un operando no depende de x.
+    struct Law { U a,b; bool variable; };
+    Law tmp[96];
+    const int base=cmp.dst+1;
+    int used=0;
+    const auto get=[&](int reg,Law& out){
+        if (reg==state) out={1,0,true};
+        else if (reg>=base && reg-base<used) out=tmp[reg-base];
+        else return false;
+        return true;
+    };
+    for (std::size_t i=jump+1;i<back-4;++i) {
+        const auto& t=code[i];
+        if (t.dst!=base+used) return {};
+        Law a,b;
+        if (t.op=="const") tmp[used]={0,t.imm,false};
+        else if (t.args.empty() || !get(t.args[0],a)) return {};
+        else if (t.op=="neg") tmp[used]={U(0)-a.a,U(0)-a.b,a.variable};
+        else if (t.args.size()!=2 || !get(t.args[1],b)) return {};
+        else if (t.op=="+") tmp[used]={a.a+b.a,a.b+b.b,a.variable||b.variable};
+        else if (t.op=="-") tmp[used]={a.a-b.a,a.b-b.b,a.variable||b.variable};
+        else if (t.op=="*" && !(a.variable && b.variable))
+            tmp[used]={a.a*b.b+b.a*a.b,a.b*b.b,a.variable||b.variable};
+        else return {};
+        ++used;
+    }
+    Law result;
+    if (!get(assign.args[0],result)) return {};
+    const auto [scale,offset]=scalar_power(result.a,result.b,n);
+    return LiteralLoop{counter,limit,state,scale,offset};
+}
+
 // El parser de MX genera la cabecera y la salida del while con etiquetas
 // distintas. Un cuerpo con una sola entrada y una sola salida es requisito.
 inline bool rewrite(Function& f, std::size_t head, std::size_t jump,
@@ -80,6 +184,14 @@ inline bool rewrite(Function& f, std::size_t head, std::size_t jump,
     if (test.args.size()!=1 || back+1>=code.size() ||
         code[back+1].op!="label" || test.imm!=code[back+1].imm ||
         code[back].imm!=code[head].imm) return false;
+    if (auto fixed=literal_loop(f,head,jump,back)) {
+        Builder b{f.regs,code[head].line,next_label,{}};
+        b.code.reserve(8);
+        const int zero=b.constant(0), one=b.constant(1);
+        emit_power(b,zero,one,fixed->state,fixed->scale,fixed->offset);
+        b.put("mov",fixed->counter,{fixed->limit});
+        return replace(f,jump+1,back,b,next_label,resume);
+    }
     std::vector<bool> external(f.regs), observable(f.regs), changed(f.regs);
     for (int i=0;i<f.params;i++) external[i]=true;
     for (std::size_t i=0;i<code.size();++i) {
@@ -212,10 +324,7 @@ inline bool rewrite(Function& f, std::size_t head, std::size_t jump,
         b.code.resize(prefix);
         b.regs=one+1;
         const auto [scale,offset]=scalar_power(*a,*c,n);
-        const auto coeff=[&](U k) { return k==0?zero:k==1?one:b.constant(k); };
-        const int factor=coeff(scale), bias=coeff(offset);
-        const int y=add("+",product(factor,state),bias);
-        if (y!=state) b.put("mov",state,{y});
+        emit_power(b,zero,one,state,scale,offset);
     } else if (a==U(1)) {
         // Traslación: x + n*b, válida incluso si la suma desborda.
         int sum=add("+",state,product(iterations(),law.b));
@@ -243,21 +352,7 @@ inline bool rewrite(Function& f, std::size_t head, std::size_t jump,
         b.put("label",-1,{},done);
     }
     b.put("mov",counter,{limit});
-    if (b.regs>1024 || f.code.size()-(back+1-head)+b.code.size()>4096) return false;
-    // Reutilizar el espacio de la región. Desplazar el sufijo como máximo
-    // una vez y transferir los operandos sin volver a reservarlos.
-    const auto old=back+1-head;
-    const auto shared=std::min(old,b.code.size());
-    std::move(b.code.begin(),b.code.begin()+shared,f.code.begin()+head);
-    if (b.code.size()<old)
-        f.code.erase(f.code.begin()+head+shared,f.code.begin()+back+1);
-    else if (b.code.size()>old)
-        f.code.insert(f.code.begin()+back+1,std::make_move_iterator(b.code.begin()+shared),
-                      std::make_move_iterator(b.code.end()));
-    f.regs=b.regs;
-    next_label=b.next_label;
-    resume=head+b.code.size();
-    return true;
+    return replace(f,head,back,b,next_label,resume);
 }
 } // namespace detail
 
