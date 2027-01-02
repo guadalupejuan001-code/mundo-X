@@ -1,8 +1,8 @@
-# MX Sistemas 0.4
+# MX Sistemas 0.5
 
 Esta rama incorpora `backend system;` al proyecto Mundo X. Permite escribir funciones con memoria, registros locales, llamadas y control de flujo dinámico. La herramienta genera objetos ELF para Linux x86-64 y ARM64 que pueden enlazarse con C o C++. El compilador de circuitos existente sigue disponible sin cambios.
 
-[Emisor ARM64 y mediciones de 0.4](ARM64.md) · [Arquitectura y resultados de 0.3](REGIONES.md) · [Ejemplo de cinco funciones](examples/regiones.mx) · [Pruebas y mediciones 0.2](LAPLACE.md) · [Ejemplos de Laplace](examples/laplace.mx) · [Resultados históricos 0.1](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
+[Sesiones, Laplace y latencia de 0.5](SESIONES.md) · [Emisor ARM64 y mediciones de 0.4](ARM64.md) · [Arquitectura y resultados de 0.3](REGIONES.md) · [Ejemplo de cinco funciones](examples/regiones.mx) · [Pruebas y mediciones 0.2](LAPLACE.md) · [Ejemplos de Laplace](examples/laplace.mx) · [Resultados históricos 0.1](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
 
 ## Primera prueba
 
@@ -17,6 +17,18 @@ make -j2
 ```
 
 La primera orden de ejecución entrega **42**. La máquina pequeña carga 41, suma uno, guarda el byte, lo lee y se detiene. Sus seis códigos de operación sirven para comprobar el lenguaje, sin depender de una ISO. El segundo programa devuelve 13330, que equivale a 0x3412. El tercero calcula 68 719 476 733 bytes con valor cero en un espacio lógico de 64 GiB con tres excepciones.
+
+## Recompilar durante una edición
+
+Desde `mx-system`, abre una sesión para un archivo y un objeto ARM64.
+
+```bash
+./mx session examples/arm64.mx build/ejemplo.o
+```
+
+Escribe `build` y pulsa Intro. Después de guardar cambios al archivo, vuelve a escribir `build`. Termina con `quit`. La sesión conserva la última versión válida en memoria. También se puede controlar por una tubería desde un editor. [Protocolo, límites y mediciones de 0.5](SESIONES.md).
+
+Las órdenes independientes `mx obj --backend=mx` y `mx llvm` también reutilizan la salida completa si coinciden el compilador, las opciones relevantes y el contenido del módulo. Usa `--trace` para revisar la caché por etapas y `--no-cache` para deshabilitarla.
 
 ## Emisor ARM64 de 0.4
 
