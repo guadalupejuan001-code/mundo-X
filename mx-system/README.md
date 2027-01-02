@@ -1,8 +1,20 @@
-# MX Sistemas 0.5
+# MX Sistemas 0.6
 
 Esta rama incorpora `backend system;` al proyecto Mundo X. Permite escribir funciones con memoria, registros locales, llamadas y control de flujo dinámico. La herramienta genera objetos ELF para Linux x86-64 y ARM64 que pueden enlazarse con C o C++. El compilador de circuitos existente sigue disponible sin cambios.
 
-[Sesiones, Laplace y latencia de 0.5](SESIONES.md) · [Emisor ARM64 y mediciones de 0.4](ARM64.md) · [Arquitectura y resultados de 0.3](REGIONES.md) · [Ejemplo de cinco funciones](examples/regiones.mx) · [Pruebas y mediciones 0.2](LAPLACE.md) · [Ejemplos de Laplace](examples/laplace.mx) · [Resultados históricos 0.1](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
+[Compilación limpia y tiempos de 0.6](LIMPIA.md) · [Sesiones, Laplace y latencia de 0.5](SESIONES.md) · [Emisor ARM64 y mediciones de 0.4](ARM64.md) · [Arquitectura y resultados de 0.3](REGIONES.md) · [Ejemplo de cinco funciones](examples/regiones.mx) · [Pruebas y mediciones 0.2](LAPLACE.md) · [Ejemplos de Laplace](examples/laplace.mx) · [Resultados históricos 0.1](RESULTADOS.md) · [Máquina de ejemplo](examples/maquina.mx) · [Memoria por reglas](examples/estados.mx) · [Operaciones de la VM](examples/vm.mx)
+
+## Compilación normal en ARM64
+
+Desde la raíz del repositorio en Linux ARM64, prepara el compilador una vez y compila un programa.
+
+```bash
+cd mx-system
+make -j2
+./build/mx obj examples/maquina.mx build/maquina.o
+```
+
+Cada invocación de `mx obj` para ARM64 usa por defecto el emisor de MX y Laplace, sin caché de compilación ni sesión. Lee el archivo, construye el objeto y termina. En x86-64 añade `--target=arm64` para obtener ese mismo objeto. La orden `./mx obj` del árbol de fuentes también comprueba si hace falta reconstruir el compilador. [Medición del proceso completo y límites](LIMPIA.md).
 
 ## Primera prueba
 
@@ -18,7 +30,7 @@ make -j2
 
 La primera orden de ejecución entrega **42**. La máquina pequeña carga 41, suma uno, guarda el byte, lo lee y se detiene. Sus seis códigos de operación sirven para comprobar el lenguaje, sin depender de una ISO. El segundo programa devuelve 13330, que equivale a 0x3412. El tercero calcula 68 719 476 733 bytes con valor cero en un espacio lógico de 64 GiB con tres excepciones.
 
-## Recompilar durante una edición
+## Sesión opcional para editores
 
 Desde `mx-system`, abre una sesión para un archivo y un objeto ARM64.
 
@@ -28,7 +40,7 @@ Desde `mx-system`, abre una sesión para un archivo y un objeto ARM64.
 
 Escribe `build` y pulsa Intro. Después de guardar cambios al archivo, vuelve a escribir `build`. Termina con `quit`. La sesión conserva la última versión válida en memoria. También se puede controlar por una tubería desde un editor. [Protocolo, límites y mediciones de 0.5](SESIONES.md).
 
-Las órdenes independientes `mx obj --backend=mx` y `mx llvm` también reutilizan la salida completa si coinciden el compilador, las opciones relevantes y el contenido del módulo. Usa `--trace` para revisar la caché por etapas y `--no-cache` para deshabilitarla.
+La opción explícita `--cache=DIR` habilita reutilización en disco para objetos ARM64 de MX. `--trace` permite comprobar las etapas. `--no-cache` deshabilita la caché también en las rutas que la usan por defecto.
 
 ## Emisor ARM64 de 0.4
 
@@ -39,16 +51,16 @@ MX_CLANG=/bin/false ./mx obj examples/arm64.mx build/arm64.o --backend=mx --targ
 readelf -h -r build/arm64.o
 ```
 
-Añade `--dotprod` si la CPU que lo ejecutará admite SDOT. El emisor directo trabaja por función, reutiliza la caché y genera el ELF en memoria. Las opciones `--whole`, `--split`, `--native` y la orden `asm` son exclusivas de LLVM. Para conservar las órdenes de 0.3, el valor predeterminado sigue siendo `--backend=llvm`. [Arquitectura, límites, prueba de la máquina y comparación nativa](ARM64.md).
+Añade `--dotprod` si la CPU que lo ejecutará admite SDOT. El emisor directo trabaja por función y genera el ELF en memoria. Las opciones `--whole`, `--split`, `--native` y la orden `asm` son exclusivas de LLVM. Los objetos x86-64 continúan usando LLVM. También puedes pedir `--backend=llvm` explícitamente para ARM64. [Arquitectura, límites, prueba de la máquina y comparación nativa](ARM64.md).
 
 ## Regiones y caché de 0.3
 
 El [lector](src/reader.hpp) identifica regiones en paralelo y analiza funciones independientes. El [compilador](src/pipeline.hpp) registra qué funciones se llaman y vuelve a validar todo el módulo, incluso si encuentra resultados previos. El [emisor LLVM](src/llvm.hpp) genera cada función en un búfer independiente. El [controlador nativo](native.py) compila los fragmentos pendientes y enlaza los objetos en orden estable.
 
 ```bash
-./mx obj examples/regiones.mx build/regiones.o --jobs=4 --trace
-./mx obj examples/regiones.mx build/regiones.o --jobs=4 --trace
-./mx obj examples/regiones.mx build/avance.o --entry=avance --trace
+./mx obj examples/regiones.mx build/regiones.o --backend=llvm --jobs=4 --trace
+./mx obj examples/regiones.mx build/regiones.o --backend=llvm --jobs=4 --trace
+./mx obj examples/regiones.mx build/avance.o --backend=llvm --entry=avance --trace
 ./mx run examples/regiones.mx energia 5
 ```
 
@@ -59,7 +71,7 @@ Si solo cambias el número de trabajadores, se pueden reutilizar las mismas entr
 | `--jobs=N` | De 1 a 32 trabajadores por etapa. De forma predeterminada se usan hasta cuatro. |
 | `--trace` | Registra en la salida de error los trabajos y las reutilizaciones. |
 | `--entry=nombre` | Selecciona una función y sus dependencias para `ir`, `plan`, `header`, `llvm`, `asm` u `obj`. La orden `run` lo hace automáticamente. |
-| `--cache=DIR` | Selecciona un directorio de confianza para almacenar entradas de compilación. El controlador usa `build/cache` por defecto. |
+| `--cache=DIR` | Selecciona un directorio de confianza para almacenar entradas de compilación. El controlador de LLVM usa `build/cache` por defecto. |
 | `--no-cache` | Omite la lectura y escritura de resultados persistentes. |
 | `--split` | Genera objetos por función y los reúne con un enlace parcial. Es el modo predeterminado de `obj` con LLVM para el anfitrión. |
 | `--whole` | Envía un módulo completo a Clang. Es el modo predeterminado de `obj` con LLVM y destino explícito. La salida `asm` usa siempre un solo módulo. |
