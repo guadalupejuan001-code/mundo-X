@@ -2,7 +2,7 @@
 #include "interpreter.hpp"
 #include "llvm.hpp"
 #include "pipeline.hpp"
-#include "arm64/backend.hpp"
+#include "session.hpp"
 #include "mundo_x/mxlang.hpp"
 #include <fstream>
 #include <iostream>
@@ -10,16 +10,6 @@
 
 using std::string;
 using mx::U;
-static string source(const string& path) {
-    std::ifstream file(path,std::ios::binary);
-    if (!file) throw std::runtime_error("no se puede leer "+path);
-    string s(1024*1024+1,0);
-    file.read(s.data(),s.size());
-    if (file.bad() || file.gcount()==std::streamsize(s.size()))
-        throw std::runtime_error("fuente ilegible o superior a 1 MiB");
-    s.resize(file.gcount());
-    return s;
-}
 static void ir(const mx::Program& p) {
     std::cout << "MXIR 1\n";
     for (const auto& f:p.funcs) {
@@ -46,13 +36,14 @@ static void header(const mx::Program& p) {
     std::cout<<"#ifdef __cplusplus\n}\n#endif\n";
 }
 static void help(){
-    std::cout<<"MX sistemas 0.4\n"
+    std::cout<<"MX sistemas 0.5\n"
       "  mx check|plan|ir|llvm|header programa.mx [--local|--raw]\n"
       "  mx run programa.mx funcion [numeros...] [--mem=bytes] [--budget=pasos] [--sparse] [--local|--raw]\n"
       "  mx obj|asm programa.mx salida [--target=arm64|x86_64|host] [--native|--dotprod] [--local|--raw]\n"
       "  mx obj acepta --backend=mx --target=arm64 [--dotprod] o --backend=llvm [--split|--whole]\n"
       "  Opciones de sistemas: --jobs=1..32 --cache=DIR|--no-cache --trace\n"
       "  Selección para ir, plan, header, llvm, obj y asm: --entry=funcion\n"
+      "  mx session programa.mx salida.o [--entry=funcion --dotprod --jobs=N] (ARM64, stdin: build, quit)\n"
       "  mx xasm circuito.mx\n";
 }
 int main(int argc,char** argv) try {
@@ -63,44 +54,76 @@ int main(int argc,char** argv) try {
         return 0;
     }
     mx::pipeline::Options opt;
+    const bool live=mode=="session";
+    if(live && (argc<4 || argv[3][0]=='-' || !argv[3][0]))
+        throw std::runtime_error("session requiere una ruta de salida");
+    string output=live?argv[3]:"";
     bool sparse=false;
     if(mode=="run" && argc>=4)opt.entry=argv[3];
     U mem=65536,budget=10000000;
     std::vector<U> args;
     auto num=[](string s){if(s.empty()) throw std::runtime_error("falta valor numérico"); return mx::frontend::number({s,1,1});};
     if(mode=="run" && argc<4) throw std::runtime_error("falta la función");
-    for(int i=mode=="run"?4:3;i<argc;i++){
+    for(int i=(mode=="run" || live)?4:3;i<argc;i++){
         string s=argv[i];
-        if(s=="--raw") opt.raw=true;
+        if(s.rfind("--output=",0)==0 && mode=="a64" && s.size()>9)output=s.substr(9);
+        else if(s=="--raw") opt.raw=true;
         else if(s=="--local") opt.local=true;
         else if(s=="--trace") opt.trace=true;
         else if(s.rfind("--jobs=",0)==0){
             auto value=num(s.substr(7));
             if(value<1 || value>32)throw std::runtime_error("se admiten de 1 a 32 trabajadores");
             opt.jobs=unsigned(value);
-        }else if(s.rfind("--cache=",0)==0 && s.size()>8) opt.cache_dir=s.substr(8);
-        else if(s=="--no-cache") opt.cache_dir.clear();
+        }else if(!live && s.rfind("--cache=",0)==0 && s.size()>8) opt.cache_dir=s.substr(8);
+        else if(!live && s=="--no-cache") opt.cache_dir.clear();
         else if(s.rfind("--parts=",0)==0 && mode=="llvm" && s.size()>8)opt.parts=s.substr(8);
         else if(s.rfind("--entry=",0)==0 && mode!="run" && mode!="check" && s.size()>8)opt.entry=s.substr(8);
         else if(s=="--sparse" && mode=="run") sparse=true;
-        else if(s=="--dotprod" && (mode=="llvm" || mode=="a64")) opt.dot=true;
+        else if(s=="--dotprod" && (mode=="llvm" || mode=="a64" || live)) opt.dot=true;
         else if(mode!="run") throw std::runtime_error("opción inesperada: "+s);
         else if(s.rfind("--mem=",0)==0) mem=num(s.substr(6));
         else if(s.rfind("--budget=",0)==0) budget=num(s.substr(9));
         else args.push_back(num(s));
     }
     if(opt.raw && opt.local) throw std::runtime_error("elige --raw o --local");
+    if(live)return mx::session::serve(path,output,opt);
     if(mode!="a64" && mode!="check" && mode!="header" && mode!="llvm" && mode!="ir" && mode!="plan" && mode!="run"){
         help();return 2;
     }
-    auto compilation=mx::pipeline::build(source(path),opt,mode);
+    const auto src=mx::files::source(path);
+    // An identical complete input needs no intermediate reads. Diagnostic
+    // builds still audit and repair individual cache entries. Split LLVM has
+    // side effects (shards) and therefore never takes the whole-result path.
+    const bool reuse=!opt.cache_dir.empty() && !opt.trace && opt.parts.empty() &&
+                     (mode=="a64" || mode=="llvm");
+    const mx::cache::Store results(reuse?opt.cache_dir:"");
+    string key;
+    auto deliver=[&](std::string_view bytes){
+        if(!output.empty()){
+            mx::files::publish(path,output,bytes);
+            return 0;
+        }
+        std::cout.write(bytes.data(),bytes.size());
+        return std::cout.flush().good()?0:1;
+    };
+    if(reuse){
+        mx::cache::Writer input;
+        input.text(mode);input.text(opt.entry);
+        input.num(opt.raw);input.num(opt.local);input.num(opt.dot);
+        input.text(src);
+        key="result-"+mx::cache::digest(input.data);
+        string artifact;
+        if(results.get(key,artifact))return deliver(artifact);
+    }
+    auto compilation=mx::pipeline::build(src,opt,mode);
     const auto& p=compilation.program;
     const auto& stats=compilation.stats;
     if(mode=="a64"){
         auto bytes=mx::a64::object(compilation,opt,std::cerr);
         if(opt.trace)compilation.trace.print(std::cerr,opt);
-        std::cout.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
-        return std::cout.flush().good()?0:1;
+        auto data=mx::session::view(bytes);
+        if(reuse)results.put(key,string(data));
+        return deliver(data);
     }
     if(opt.trace)compilation.trace.print(std::cerr,opt);
     if(mode=="plan"){
@@ -117,7 +140,10 @@ int main(int argc,char** argv) try {
         std::cerr<<"constantes="<<stats.constants<<" reutilizadas="<<stats.reuse
                  <<" permutaciones="<<stats.permutations<<" fondo="<<stats.background
                  <<" eliminadas="<<stats.dead<<"\n";
-    } else if(mode=="llvm") std::cout<<compilation.llvm;
+    } else if(mode=="llvm"){
+        if(reuse)results.put(key,compilation.llvm);
+        return deliver(compilation.llvm);
+    }
     else if(mode=="header") header(p);
     else if(mode=="check") std::cout<<"OK funciones="<<p.funcs.size()<<"\n";
     else if(mode=="run"){

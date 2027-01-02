@@ -105,7 +105,7 @@ inline Unit parse_one(const std::string& src,const Span& span) {
 }
 
 // Even a cached caller must see a changed signature or a new cycle.
-inline void validate(const std::vector<Unit>& units,const std::vector<Span>& spans) {
+template<class Units> inline void validate(const Units& units,const std::vector<Span>& spans) {
     using frontend::error;
     if(units.empty() || units.size()!=spans.size())throw std::runtime_error("índice de funciones inválido");
     std::map<std::string,std::size_t> names;

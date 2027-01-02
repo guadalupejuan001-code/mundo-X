@@ -24,18 +24,39 @@ inline bool query(const Inst& t) { return t.op=="find8" || t.op=="dot_i8"; }
 struct Calls {
     std::map<std::string,const Function*> names;
     std::set<std::string> dirty;
+    // The functions must remain alive and immutable while this summary is used.
+    explicit Calls(const std::vector<const Function*>& view) { build(view); }
     explicit Calls(const Program& p) {
-        for(auto& f:p.funcs) names[f.name]=&f;
-        bool changed=true;
-        while(changed){
-            changed=false;
-            for(auto& f:p.funcs) if(!dirty.count(f.name)){
-                for(auto& t:f.code) if(writes(t) || (t.op=="call" && changes(t.callee))){
-                    dirty.insert(f.name); changed=true; break;
-                }
+        std::vector<const Function*> view;
+        view.reserve(p.funcs.size());
+        for(const auto& f:p.funcs)view.push_back(&f);
+        build(view);
+    }
+private:
+    void build(const std::vector<const Function*>& view) {
+        for(auto f:view)names[f->name]=f;
+        // Scan each body once. A write or unknown call is a seed. Only its
+        // callers need to be reconsidered, even for reverse declaration order.
+        std::map<const Function*,std::vector<const Function*>> callers;
+        std::vector<const Function*> pending;
+        auto mark=[&](const Function* f){
+            if(dirty.insert(f->name).second)pending.push_back(f);
+        };
+        for(auto f:view){
+            for(const auto& t:f->code){
+                if(writes(t)){mark(f);break;}
+                if(t.op!="call")continue;
+                auto target=names.find(t.callee);
+                if(target==names.end()){mark(f);break;}
+                callers[target->second].push_back(f);
             }
         }
+        for(std::size_t k=0;k<pending.size();++k){
+            auto it=callers.find(pending[k]);
+            if(it!=callers.end())for(auto f:it->second)mark(f);
+        }
     }
+public:
     bool changes(const std::string& name) const { return !names.count(name) || dirty.count(name); }
     void expose(Function& f,Report& stat) const {
         // Only inline leaf functions without branches. Registers are fresh per

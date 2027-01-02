@@ -1,4 +1,5 @@
 #include "composer.hpp"
+#include "laplace/algebra.hpp"
 #include "parser.hpp"
 #include "interpreter.hpp"
 #include "optimizer.hpp"
@@ -37,8 +38,36 @@ static void straight(const Program& p) {
     for (const auto& t:p.funcs[0].code) check(t.op!="jmp","queda una vuelta");
 }
 
+static void scalar_laws() {
+    constexpr U max=~U(0);
+    std::mt19937_64 rng(58107);
+    auto compare=[&](U a,U b,U n) {
+        auto matrix=mundo_x::laplace::Affine::identity(1);
+        matrix.at(0,0)=a;
+        matrix.at(0,1)=b;
+        const auto reference=matrix.power(n);
+        auto [m,k]=mx::laplace::detail::scalar_power(a,b,n);
+        check(m==reference.at(0,0) && k==reference.at(0,1),"coeficientes de Laplace");
+        if (n<=256) {
+            const U initial=rng();
+            U x=initial;
+            for (U i=0;i<n;i++) x=a*x+b;
+            check(x==m*initial+k,"ley escalar frente a iteración");
+        }
+    };
+    for (U a:{U(0),U(1),U(2),U(3),max})
+        for (U b:{U(0),U(1),max})
+            for (U n:{U(0),U(1),U(2),U(256),U(1)<<63,max})
+                compare(a,b,n);
+    for (unsigned i=0;i<2048;i++) {
+        const U a=rng(), b=rng(), n=rng();
+        compare(a,b,i%2?n:n%257);
+    }
+}
+
 int main() {
     constexpr U max=~U(0);
+    scalar_laws();
     std::mt19937_64 rng(29017);
     const auto raw=parse("var i=0; var x=s; while i<n { x=x*m+k; i=i+1; } return x;");
     const auto fast=composed(raw);
@@ -93,7 +122,9 @@ int main() {
         {1,"var i=0; var x=s; while i<n { let y=x; x=k; x=x+y*m; i=i+1; } return x+i;"},
         {1,"var i=7; if m { i=22; } var x=s; while i<19 { x=x*3+7; i=i+1; } return x-i;"},
         {2,"var i=0; var x=s; while i<n { x=x*3+k; i=i+1; } "
-           "while i { x=x*m+1; i=i-1; } return x+i;"}
+           "while i { x=x*m+1; i=i-1; } return x+i;"},
+        {3,"var i=0; var x=s; while i<3 { x=x+0; x=x+0; x=x+0; i=i+1; } "
+           "while i<n { x=x*m+k; i=i+1; } while i { x=x+k; i=i-1; } return x+i;"}
     };
     for (const auto& [hits,body]:cases) {
         const auto before=parse(body);

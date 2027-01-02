@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <iostream>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -25,6 +27,38 @@ const std::string helpers =
     "fn read(a:u64)->u64 { return load8(a); }"
     "fn write(a:u64,x:u64)->u64 { store8(a,x); return x; }"
     "fn via(a:u64,x:u64)->u64 { return write(a,x); }";
+
+// Exercise the effect summary alone. The reader separately rejects cycles
+// and missing symbols. The analysis must terminate even on incomplete IR.
+void write_summary() {
+    mx::Program p;
+    auto add=[&](std::string name,std::vector<std::string> callees,std::string op=""){
+        mx::Function f{name,0,0,{}};
+        for(auto& c:callees)f.code.push_back({"call",-1,{},0,c,1});
+        if(!op.empty())f.code.push_back({op,-1,{},0,"",1});
+        p.funcs.push_back(std::move(f));
+    };
+    add("root",{"left","right","left"});
+    add("left",{"relay"});
+    add("right",{"relay"});
+    add("relay",{"sink"});
+    add("sink",{"relay"},"store8");
+    add("pure_a",{"pure_b"},"load8");
+    add("pure_b",{"pure_a"});
+    add("outside",{"unknown"});
+    add("unknown",{"missing"});
+    add("copy_op",{},"copy");
+    add("fill_op",{},"fill8");
+    const std::set<std::string> expected{"root","left","right","relay","sink",
+                                         "outside","unknown","copy_op","fill_op"};
+    const mx::state::Calls direct(p);
+    std::vector<const mx::Function*> view;
+    for(auto it=p.funcs.rbegin();it!=p.funcs.rend();++it)view.push_back(&*it);
+    const mx::state::Calls reverse(view);
+    if(direct.dirty!=expected || reverse.dirty!=expected || !reverse.changes("missing") ||
+       reverse.changes("pure_a") || reverse.changes("pure_b"))
+        throw std::runtime_error("incorrect transitive write summary");
+}
 
 struct Path {
     std::string source;
@@ -167,6 +201,7 @@ void branches() {
 } // namespace
 
 int main() try {
+    write_summary();
     // Even when the unmodified tail is long, the rewrite is all or nothing.
     std::string src="backend system; fn f(p:u64,n:u64,x:u64,y:u64)->u64 {";
     for(int i=0;i<70;i++)src+="fill8(p,n,x);store8(p,y);find8(p,n,x);";

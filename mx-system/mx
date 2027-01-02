@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
-root=$(cd -- "$(dirname -- "$0")" && pwd)
+# Fast startup without spawning make or dirname on every invocation.
+case "$0" in
+    */*) root=${0%/*} ;;
+    *) root=. ;;
+esac
+[[ "$root" == /* ]] || root="$PWD/$root"
 compiler="$root/build/mxc"
-if [[ ! -x "$compiler" ]] || ! make --no-print-directory -s -q -C "$root" build/mxc; then
-    make --no-print-directory -s -C "$root" all >&2
-fi
+for dep in "$root"/{Makefile,src/main.cpp,src/*.hpp,src/laplace/*.hpp,src/arm64/*.hpp,../native/include/mundo_x/mxlang.hpp}; do
+    if [[ ! -x "$compiler" || ! -f "$dep" || "$dep" -nt "$compiler" ]]; then
+        make --no-print-directory -s -C "$root" all >&2
+        break
+    fi
+done
 cache="--cache=$root/build/cache"
 case "${1:-}" in
   asm|obj) ;;
@@ -45,12 +53,7 @@ if [[ $backend == mx ]]; then
         echo 'El emisor directo requiere obj --backend=mx --target=arm64 [--dotprod], sin --native, --whole ni --split' >&2
         exit 2
     fi
-    # Keep the previous output intact on any failure. One direct path only.
-    tmp=$(mktemp -- "${dst}.tmp.XXXXXXXX")
-    trap 'rm -f -- "$tmp"' EXIT
-    "$compiler" a64 "$src" "${opts[@]}" "$cache" > "$tmp"
-    mv -T -- "$tmp" "$dst"
-    exit 0
+    exec "$compiler" a64 "$src" "${opts[@]}" "$cache" "--output=$dst"
 fi
 if (( tune )); then
   if [[ "$target" != host || "$dot" == 1 ]]; then echo 'Usa --native solo con host y sin --dotprod' >&2; exit 2; fi

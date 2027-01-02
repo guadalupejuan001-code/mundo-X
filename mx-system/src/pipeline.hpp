@@ -4,6 +4,7 @@
 #include "records.hpp"
 #include <fstream>
 #include <numeric>
+#include <mutex>
 #include <ostream>
 #include <set>
 
@@ -94,7 +95,11 @@ inline Inputs read(const string& src,const Options& o,const cache::Store& store,
 struct Selection {
     std::vector<std::size_t> order;
     std::vector<string> revisions;
-    Selection(const Inputs& in,const Options& o,Trace& t) {
+    // The same validated closure drives disk keys and in-memory invalidation.
+    // With an edit mask, propagate only along actual edges, in postorder.
+    template<class Input>
+    Selection(const Input& in,const Options& o,Trace& t,
+              std::vector<unsigned char>* changed=nullptr) {
         const auto n=in.units.size();
         std::map<string,std::size_t> index;
         for(std::size_t i=0;i<n;++i)index.emplace(in.units[i].fn.name,i);
@@ -103,14 +108,17 @@ struct Selection {
         auto visit=[&](auto& self,std::size_t i)->void {
             if(active[i])return;
             active[i]=true;
-            string material=in.identities[i];
+            string material;
+            if(!changed && !in.identities.empty())material=in.identities[i];
             std::set<std::size_t> seen;
             for(auto& c:in.units[i].calls){
                 auto j=index.at(c.name.text);
                 if(!seen.insert(j).second)continue;
                 ++t.edges;
                 self(self,j);
-                material+=revisions[j];
+                if(changed){
+                    if(!o.raw && !o.local)(*changed)[i]|=(*changed)[j];
+                }else material+=revisions[j];
             }
             if(!material.empty())revisions[i]=cache::digest(material);
         };
@@ -133,7 +141,8 @@ inline void transform(Inputs& in,const Selection& sel,const Options& o,const cac
     for(auto i:sel.order)original.funcs.push_back(std::move(in.units[i].fn));
     if(!optimize || o.raw)result.program=std::move(original);
     else{
-        const state::Calls calls(original);
+        std::once_flag init;
+        std::optional<state::Calls> calls;
         const auto n=sel.order.size();
         std::vector<cache::Optimized> out(n);
         std::vector<unsigned char> hits(n);
@@ -147,8 +156,12 @@ inline void transform(Inputs& in,const Selection& sel,const Options& o,const cac
                     hits[j]=1;return;
                 }catch(const cache::Invalid&){}
             }
+            std::call_once(init,[&]{
+                if(o.local || !t.edges)calls.emplace(std::vector<const Function*>{});
+                else calls.emplace(original);
+            });
             out[j].fn=original.funcs[j];
-            out[j].stats=mx::optimize_one(out[j].fn,calls,!o.local);
+            out[j].stats=mx::optimize_one(out[j].fn,*calls,!o.local);
             if(store.enabled())store.put(key,cache::pack(out[j]));
         });
         t.opt_hits=std::accumulate(hits.begin(),hits.end(),0u);

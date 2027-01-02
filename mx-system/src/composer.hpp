@@ -1,7 +1,7 @@
 #pragma once
 #include "ir.hpp"
-#include "laplace/algebra.hpp"
 #include <algorithm>
+#include <iterator>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -11,6 +11,28 @@
 // En este dominio la composición es exacta con la aritmética u64 de MX.
 namespace mx::laplace {
 namespace detail {
+
+// Especialización de Laplace para una variable. La matriz homogénea
+// [[a,b],[0,1]] solo necesita dos coeficientes. Componer T después de R
+// da (a*R.a, a*R.b+b). La aritmética u64 mantiene el desborde de MX.
+inline std::pair<U,U> scalar_power(U a,U b,U n) noexcept {
+    if (!n) return {1,0};
+    if (!a) return {0,b};
+    if (a==1) return {1,n*b};
+    U factor=1,bias=0;
+    while (n) {
+        if (n&1) {
+            bias=a*bias+b;
+            factor=a*factor;
+        }
+        n>>=1;
+        if (n) {
+            b=a*b+b;
+            a*=a;
+        }
+    }
+    return {factor,bias};
+}
 
 struct Affine {
     // Registros de los dos coeficientes, independientes de x y del contador.
@@ -104,6 +126,7 @@ inline bool rewrite(Function& f, std::size_t head, std::size_t jump,
 
     Builder b{f.regs,code[head].line,next_label,{}};
     // Mantener la prueba inicial: si no hay vueltas, ni siquiera se cambia i.
+    b.code.reserve(back+1-head+16);
     b.code.assign(code.begin()+head,code.begin()+jump+1);
     const int zero=b.constant(0), one=b.constant(1);
     const auto prefix=b.code.size();
@@ -188,12 +211,9 @@ inline bool rewrite(Function& f, std::size_t head, std::size_t jump,
         const U n=up ? (*init<*bound?*bound-*init:0) : (*init>*bound?*init-*bound:0);
         b.code.resize(prefix);
         b.regs=one+1;
-        auto matrix=mundo_x::laplace::Affine::identity(1);
-        matrix.at(0,0)=*a;
-        matrix.at(0,1)=*c;
-        const auto power=matrix.power(n);
+        const auto [scale,offset]=scalar_power(*a,*c,n);
         const auto coeff=[&](U k) { return k==0?zero:k==1?one:b.constant(k); };
-        const int factor=coeff(power.at(0,0)), bias=coeff(power.at(0,1));
+        const int factor=coeff(scale), bias=coeff(offset);
         const int y=add("+",product(factor,state),bias);
         if (y!=state) b.put("mov",state,{y});
     } else if (a==U(1)) {
@@ -224,8 +244,16 @@ inline bool rewrite(Function& f, std::size_t head, std::size_t jump,
     }
     b.put("mov",counter,{limit});
     if (b.regs>1024 || f.code.size()-(back+1-head)+b.code.size()>4096) return false;
-    f.code.erase(f.code.begin()+head,f.code.begin()+back+1);
-    f.code.insert(f.code.begin()+head,b.code.begin(),b.code.end());
+    // Reutilizar el espacio de la región. Desplazar el sufijo como máximo
+    // una vez y transferir los operandos sin volver a reservarlos.
+    const auto old=back+1-head;
+    const auto shared=std::min(old,b.code.size());
+    std::move(b.code.begin(),b.code.begin()+shared,f.code.begin()+head);
+    if (b.code.size()<old)
+        f.code.erase(f.code.begin()+head+shared,f.code.begin()+back+1);
+    else if (b.code.size()>old)
+        f.code.insert(f.code.begin()+back+1,std::make_move_iterator(b.code.begin()+shared),
+                      std::make_move_iterator(b.code.end()));
     f.regs=b.regs;
     next_label=b.next_label;
     resume=head+b.code.size();
@@ -238,6 +266,7 @@ inline bool rewrite(Function& f, std::size_t head, std::size_t jump,
 inline unsigned compose(Function& f) {
     U label=0;
     for (const auto& t:f.code) if(t.op=="label") label=std::max(label,t.imm+1);
+    if (!label) return 0;
     unsigned count=0;
     for (std::size_t i=0;i<f.code.size();) {
         if (f.code[i].op!="label") {++i;continue;}

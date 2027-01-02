@@ -23,10 +23,13 @@ test: all build/a64_units build/syntax build/reference build/paths build/compose
 	python3 tests/pipeline.py
 	python3 tests/native_cache.py
 	python3 tests/a64_cli.py
+	python3 tests/session.py
+	python3 tests/results.py
 	bash tests/direct.sh
 	bash tests/check.sh
 	bash tests/a64_regression.sh
 bench: all
+	python3 tests/session_bench.py
 	bash tests/direct.sh bench
 	bash tests/bench.sh
 	python3 tests/pipeline_bench.py
