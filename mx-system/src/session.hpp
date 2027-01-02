@@ -24,7 +24,6 @@ struct Snapshot {
     string text;
     std::vector<reader::Span> spans;
     Units units;
-    std::vector<string> identities; // Selection uses the change mask in this mode.
     std::vector<std::shared_ptr<const a64::Symbol>> symbols;
     Bytes bytes;
     unsigned selected=0;

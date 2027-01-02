@@ -5,10 +5,15 @@ HEADERS = $(wildcard src/*.hpp src/laplace/*.hpp src/arm64/*.hpp) ../native/incl
 # Different compiler sources never share a serialized MXIR cache.
 BUILD_ID = $(shell cat src/main.cpp $(HEADERS) | sha256sum | cut -c1-32)
 .PHONY: all test bench clean
-all: build/mxc
+all: build/mxc build/mx
 build:
 	mkdir -p $@
-build/mxc: src/main.cpp $(HEADERS) Makefile | build
+# Native, self-contained startup for standard ARM64 builds. The extended
+# driver retains the LLVM and optional persistent cache dependencies.
+MX_EXEFLAGS ?= -static-pie
+build/mx: src/driver.cpp src/main.cpp $(HEADERS) Makefile | build
+	$(CXX) $(CXXFLAGS) $(FLAGS) $(MX_EXEFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections $< -o $@.tmp.$$$$ && mv $@.tmp.$$$$ $@
+build/mxc: src/main.cpp src/driver.cpp $(HEADERS) Makefile | build
 	$(CXX) $(CXXFLAGS) $(FLAGS) -DMX_BUILD_ID='"$(BUILD_ID)"' $< -lcrypto -o $@.tmp.$$$$ && mv $@.tmp.$$$$ $@
 build/%: tests/%.cpp $(HEADERS) | build
 	$(CXX) $(CXXFLAGS) $(FLAGS) $< -o $@

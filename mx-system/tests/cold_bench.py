@@ -41,8 +41,9 @@ def bench(tmp, old, rounds):
     if old:
         drivers["previous"]=old.resolve()/"mx"
     drivers["default"]=ROOT/"mx"
+    drivers["binary"]=ROOT/"build/mx"
     for driver in drivers.values():
-        if not (driver.parent/"build/mxc").is_file():
+        if not driver.is_file() or (driver.parent==ROOT and not (ROOT/"build/mxc").is_file()):
             raise RuntimeError("prebuild each compiler before timing")
     machine=(ROOT/"examples/maquina.mx").read_text()
     examples={"machine": lambda i: machine.replace("return 257;",f"return {257+i};"),
@@ -60,7 +61,7 @@ def bench(tmp, old, rounds):
                 out=tmp/f"{name}-{i}-{version}.o"
                 if out.exists():
                     raise AssertionError("destination is not new")
-                flags=default if version=="default" else FLAGS
+                flags=default if version in ("default","binary") else FLAGS
                 cmd=[drivers[version],"obj",src,out,*flags]
                 start=perf_counter_ns()
                 sp.run(cmd,env=ENV,stdin=sp.DEVNULL,stdout=sp.DEVNULL,check=True)
@@ -96,7 +97,7 @@ def bench(tmp, old, rounds):
 if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--baseline",type=Path,help="prebuilt MX 0.5 mx-system directory")
-    parser.add_argument("--rounds",type=int,default=33)
+    parser.add_argument("--rounds",type=int,default=40)
     args=parser.parse_args()
     if args.rounds<=0:
         parser.error("invalid rounds")

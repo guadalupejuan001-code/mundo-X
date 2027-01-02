@@ -5,6 +5,7 @@
 #include <fstream>
 #include <numeric>
 #include <mutex>
+#include <type_traits>
 #include <ostream>
 #include <set>
 
@@ -51,22 +52,29 @@ inline std::vector<reader::Span> locate(const string& src,const Options& o,
     return v;
 }
 
-struct Inputs {
+struct CleanInputs {
     std::vector<reader::Span> spans;
     std::vector<reader::Unit> units;
-    std::vector<string> identities;
 };
-inline Inputs read(const string& src,const Options& o,const cache::Store& store,Trace& t) try {
-    Inputs in;
-    in.spans=locate(src,o,store,t);
+struct Inputs : CleanInputs { std::vector<string> identities; };
+template<class Input=Inputs>
+inline Input read(const string& src,const Options& o,const cache::Store& store,Trace& t) try {
+    Input in;
+    constexpr bool disk=std::is_same_v<Input,Inputs>;
+    if constexpr(disk)in.spans=locate(src,o,store,t);
+    else{
+        in.spans=reader::index(src,src.size()<131072?1:o.jobs);
+        t.chunks=unsigned((src.size()+reader::chunk_size-1)/reader::chunk_size);
+    }
     const auto n=in.spans.size();
     t.functions=unsigned(n);
-    in.units.resize(n);in.identities.resize(n);
+    in.units.resize(n);
+    if constexpr(disk)in.identities.resize(n);
     std::vector<unsigned char> hits(n);
     t.readers=parallel::each(n,o.jobs,[&](std::size_t i){
         const auto& p=in.spans[i];
         string key,data;
-        if(store.enabled()){
+        if constexpr(disk)if(store.enabled()){
             auto source=std::string_view(src).substr(p.start,p.end-p.start);
             in.identities[i]=cache::digest(source);
             key="read-"+in.identities[i];
@@ -76,7 +84,7 @@ inline Inputs read(const string& src,const Options& o,const cache::Store& store,
             }catch(const cache::Invalid&){}
         }
         in.units[i]=reader::parse_one(src,p);
-        if(store.enabled())store.put(key,cache::pack(in.units[i]));
+        if constexpr(disk)if(store.enabled())store.put(key,cache::pack(in.units[i]));
     });
     t.read_hits=std::accumulate(hits.begin(),hits.end(),0u);
     t.parsed=t.functions-t.read_hits;
@@ -109,7 +117,7 @@ struct Selection {
             if(active[i])return;
             active[i]=true;
             string material;
-            if(!changed && !in.identities.empty())material=in.identities[i];
+            if constexpr(std::is_same_v<Input,Inputs>)material=in.identities[i];
             std::set<std::size_t> seen;
             for(auto& c:in.units[i].calls){
                 auto j=index.at(c.name.text);
@@ -118,9 +126,11 @@ struct Selection {
                 self(self,j);
                 if(changed){
                     if(!o.raw && !o.local)(*changed)[i]|=(*changed)[j];
-                }else material+=revisions[j];
+                }else if constexpr(std::is_same_v<Input,Inputs>)material+=revisions[j];
             }
-            if(!material.empty())revisions[i]=cache::digest(material);
+            if constexpr(std::is_same_v<Input,Inputs>){
+                if(!material.empty())revisions[i]=cache::digest(material);
+            }
         };
         if(o.entry.empty()){
             for(std::size_t i=0;i<n;++i)visit(visit,i);

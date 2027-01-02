@@ -58,7 +58,7 @@ inline std::vector<std::uint8_t> compile_once(const std::string& src,pipeline::O
     if(!opt.cache_dir.empty())throw std::logic_error("se esperaba una compilación sin caché");
     if(src.size()<4096)opt.jobs=1;
     pipeline::Trace stats;
-    auto in=pipeline::read(src,opt,cache::Store(""),stats);
+    auto in=pipeline::read<pipeline::CleanInputs>(src,opt,cache::Store(""),stats);
     const pipeline::Selection sel(in,opt,stats);
     const auto n=sel.order.size();
     std::vector<const Function*> originals;
